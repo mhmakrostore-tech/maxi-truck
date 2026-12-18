@@ -6,7 +6,7 @@ import {
   auth, db, googleProvider,
   signInWithPopup, signInWithEmailAndPassword, onAuthStateChanged, signOut,
   collection, doc, getDocs, getDocsFromServer, runTransaction, setDoc, addDoc, deleteDoc, updateDoc, query, where, onSnapshot, writeBatch, increment
-} from './firebase-app.js?v=65-3';
+} from './firebase-app.js?v=65-5';
 
 const ADMIN_EMAILS = new Set(['mh.makrostore@gmail.com','sales@maxi.com']);
 const TABLET_EMAIL = 'maxitrucktablet@maxitruck.local';
@@ -309,7 +309,7 @@ function dataSignature(arr, fields){
 
 const productFields=[
   'id','code','name','category','price','p12Price','qtyPrice1Qty','qtyPrice1Price',
-  'qtyPrice2Qty','qtyPrice2Price','crtPrice','crtPcs','crtFree','stock',
+  'qtyPrice2Qty','qtyPrice2Price','crtPrice','crtPcs','crtFree','mixCrtEnabled','mixCrtGroup','stock',
   'commission','commissionBase','tpP12CommissionBase','tpCrtCommissionBase',
   'tpCommission','ob','photo','hiddenFromSales'
 ];
@@ -894,6 +894,9 @@ function fillProductForm(p){
   document.getElementById('pCrtPrice').value=p.crtPrice ?? '';
   document.getElementById('pCrtPcs').value=p.crtPcs ?? '';
   document.getElementById('pCrtFree').checked=!!p.crtFree;
+  document.getElementById('pMixCrt').checked=!!p.mixCrtEnabled;
+  document.getElementById('pMixCrtGroup').value=p.mixCrtGroup||'';
+  refreshMixCrtForm();
   document.getElementById('pStock').value=p.stock ?? 0;
   document.getElementById('pCommission').value=p.commission ?? 0;
   document.getElementById('pCommissionBase').value=p.commissionBase ?? '';
@@ -987,11 +990,27 @@ document.getElementById('pCode').addEventListener('blur',()=>{
   lookupProductByCode(document.getElementById('pCode').value,{showMessage:false});
 });
 
+function refreshMixCrtForm(){
+  const top=document.getElementById('pCategory').value==='TOPPERS';
+  const enabled=document.getElementById('pMixCrt');
+  const group=document.getElementById('pMixCrtGroup');
+  enabled.disabled=!top;
+  group.disabled=!top||!enabled.checked;
+  if(enabled.checked&&top&&!group.value.trim())group.value='TOPPERS';
+  const names=[...new Set(products.filter(p=>p.mixCrtEnabled&&p.mixCrtGroup).map(p=>p.mixCrtGroup))].sort();
+  document.getElementById('mixCrtGroupList').innerHTML=names.map(n=>`<option value="${esc(n)}"></option>`).join('');
+}
+document.getElementById('pCategory').addEventListener('change',refreshMixCrtForm);
+document.getElementById('pMixCrt').addEventListener('change',refreshMixCrtForm);
+
 function resetProductForm(){
   ['productId','pCode','pName','pPrice','pP12Price','pQtyPrice1Qty','pQtyPrice1Price','pQtyPrice2Qty','pQtyPrice2Price','pCrtPrice','pCrtPcs','pStock','pCommission','pOb'].forEach(id=>document.getElementById(id).value='');
   document.getElementById('pPhoto').value='';
   document.getElementById('pCategory').value='CANDY';
   document.getElementById('pCrtFree').checked=false;
+  document.getElementById('pMixCrt').checked=false;
+  document.getElementById('pMixCrtGroup').value='';
+  refreshMixCrtForm();
   setPhotoPreview('');
   document.getElementById('pCommissionBase').value='';
   document.getElementById('pTpP12CommissionBase').value='';
@@ -1021,6 +1040,8 @@ document.getElementById('saveProductBtn').onclick=async()=>{
     crtPrice:document.getElementById('pCrtPrice').value===''?null:Number(document.getElementById('pCrtPrice').value),
     crtPcs:document.getElementById('pCrtPcs').value===''?null:Number(document.getElementById('pCrtPcs').value),
     crtFree:document.getElementById('pCrtFree').checked===true,
+    mixCrtEnabled:document.getElementById('pCategory').value==='TOPPERS'&&document.getElementById('pMixCrt').checked,
+    mixCrtGroup:document.getElementById('pMixCrtGroup').value.trim().replace(/\s+/g,' ').toUpperCase(),
     stock:Number(document.getElementById('pStock').value),
     commission:Number(document.getElementById('pCommission').value||0),
     commissionBase:Number(document.getElementById('pCommissionBase').value||0),
@@ -1051,6 +1072,11 @@ document.getElementById('saveProductBtn').onclick=async()=>{
   if((data.qtyPrice2Qty!==null)!=(data.qtyPrice2Price!==null)){showToast('Vul bij aantalprijs 2 zowel aantal als prijs in.');return;}
   if(data.qtyPrice1Qty!==null && data.qtyPrice1Qty<2){showToast('Aantalprijs 1 moet minimaal 2 zijn.');return;}
   if(data.qtyPrice2Qty!==null && data.qtyPrice2Qty<2){showToast('Aantalprijs 2 moet minimaal 2 zijn.');return;}
+  if(data.mixCrtEnabled){
+    if(!data.mixCrtGroup){showToast('Vul de kartongroep in.');return;}
+    if(data.crtPrice===null||!Number.isFinite(data.crtPrice)||data.crtPrice<0||!Number.isSafeInteger(data.crtPcs)||data.crtPcs<1){showToast('Vul de CRT-prijs en een heel aantal PCS per CRT in.');return;}
+    if(data.crtFree){showToast('CRT combineren geldt voor gesloten kartons zonder +1 FREE.');return;}
+  }else data.mixCrtGroup='';
   if(data.crtPrice===null){data.crtPcs=null;data.crtFree=false;}
   const effectiveId=id || document.getElementById('productId').value;
   try{
@@ -1112,7 +1138,7 @@ function renderProducts(){
     <td>${currentRole==='admin'?`<button class="icon-btn admin-visibility-btn ${p.hiddenFromSales?'admin-show-btn':'admin-hide-btn'}" data-toggle-hidden="${p.id}" title="Klik om zichtbaarheid te veranderen">${p.hiddenFromSales?'Nee':'Ja'}</button>`:(p.hiddenFromSales?'Nee':'Ja')}</td>
     <td class="${Number(p.stock)<0?'admin-negative-stock':''}">${currentRole==='admin'?`<input type="number" step="1" class="admin-stock-input ${Number(p.stock)<0?'admin-negative-stock':''}" data-stock-id="${p.id}" value="${Number(p.stock)||0}" aria-label="Voorraad van ${esc(p.name)} aanpassen" title="Wijzig voorraad en druk Enter of klik buiten het vak">`:p.stock}</td>
     <td class="admin-product-name" title="${esc(p.name)}">${esc(p.name)}</td>
-    <td>${esc(p.category||'-')}</td>
+    <td>${esc(p.category||'-')}${p.category==='TOPPERS'&&p.mixCrtEnabled?`<div style="color:#166534;font-weight:700">CRT: ${esc(p.mixCrtGroup||'TOPPERS')}</div>`:''}</td>
     <td>${money(p.price)}</td>
     <td>${p.p12Price!=null?money(p.p12Price):'-'}</td>
     <td>${p.crtPrice!=null?money(p.crtPrice):'-'}</td>
@@ -1235,7 +1261,29 @@ document.getElementById('truckSearchJump').onclick=()=>{
   input.select();
 };
 
+let pendingSaleSearchReset=false;
+let saleSearchResetTimer=null;
+function clearSearchAfterSelection(mode='now'){
+  const search=document.getElementById('productSearch');
+  if(search.value.trim()){
+    search.value='';
+    pendingSaleSearchReset=true;
+  }
+  if(!pendingSaleSearchReset)return;
+  // Keep the focused quantity field alive while the seller types e.g. 12 or 24.
+  if(mode==='typing')return;
+  if(mode==='now'){renderProductSearch();return;}
+  clearTimeout(saleSearchResetTimer);
+  saleSearchResetTimer=setTimeout(()=>{
+    if(!pendingSaleSearchReset)return;
+    if(document.activeElement?.matches?.('#productResults .sale-unit-qty'))return;
+    renderProductSearch();
+  },150);
+}
 function renderProductSearch(){
+  pendingSaleSearchReset=false;
+  clearTimeout(saleSearchResetTimer);
+  saleSearchResetTimer=null;
   const q=document.getElementById('productSearch').value.toLowerCase().trim();
   const words=q.split(/\s+/).filter(Boolean);
 
@@ -1272,7 +1320,7 @@ function renderProductSearch(){
     const qty=saved?String(saved.qty):'';
     return `<div class="sale-unit-row"><div class="sale-unit-info"><b>${label}</b><span>${money(price)}</span></div><div class="sale-qty-control"><button type="button" class="sale-step" data-step="-1" aria-label="${label} verminderen">−</button><input class="sale-unit-qty" type="number" min="1" step="1" placeholder="Aantal" inputmode="numeric" aria-label="Aantal ${label}" data-qty-unit="${unit}" data-qty-product="${p.id}" value="${qty}"><button type="button" class="sale-step" data-step="1" aria-label="${label} verhogen">+</button></div></div>`;
   };
-  document.getElementById('productResults').innerHTML=arr.map(p=>`<article class="product-card sale-grid-card">${p.photo?`<img class="product-card-photo" src="${p.photo}" alt="${esc(p.name)}">`:''}<div class="sale-card-category">${esc(p.category||'CANDY')}</div><strong class="sale-card-name">${esc(p.name)}</strong><span class="sale-card-code">${esc(p.code||'')}</span><div class="sale-unit-list">${saleRow(p,'EACH','EACH',p.price)}${p.p12Price!=null?saleRow(p,'P12','P12',p.p12Price):''}${p.crtPrice!=null?saleRow(p,'CRT','CRT'+(p.crtFree?' +1 FREE':''),p.crtPrice):''}${p.qtyPrice1Qty!=null?saleRow(p,'DEAL1',p.qtyPrice1Qty+' EACH',p.qtyPrice1Price):''}${p.qtyPrice2Qty!=null?saleRow(p,'DEAL2',p.qtyPrice2Qty+' EACH',p.qtyPrice2Price):''}</div></article>`).join('')||'<div class="muted">Geen product gevonden.</div>';
+  document.getElementById('productResults').innerHTML=arr.map(p=>`<article class="product-card sale-grid-card">${p.photo?`<img class="product-card-photo" src="${p.photo}" alt="${esc(p.name)}">`:''}<div class="sale-card-category">${esc(p.category||'CANDY')}</div><strong class="sale-card-name">${esc(p.name)}</strong><span class="sale-card-code">${esc(p.code||'')}</span>${p.category==='TOPPERS'&&p.mixCrtEnabled?`<span style="color:#166534;font-size:.85em;font-weight:700">CRT combineren: ${esc(p.mixCrtGroup||'TOPPERS')}</span>`:''}<div class="sale-unit-list">${saleRow(p,'EACH','EACH',p.price)}${p.p12Price!=null?saleRow(p,'P12','P12',p.p12Price):''}${p.crtPrice!=null?saleRow(p,'CRT','CRT'+(p.crtFree?' +1 FREE':''),p.crtPrice):''}${p.qtyPrice1Qty!=null?saleRow(p,'DEAL1',p.qtyPrice1Qty+' EACH',p.qtyPrice1Price):''}${p.qtyPrice2Qty!=null?saleRow(p,'DEAL2',p.qtyPrice2Qty+' EACH',p.qtyPrice2Price):''}</div></article>`).join('')||'<div class="muted">Geen product gevonden.</div>';
   document.querySelectorAll('#productResults .sale-unit-qty').forEach(input=>{
     input.addEventListener('input',()=>{
       const raw=input.value.trim();
@@ -1280,7 +1328,10 @@ function renderProductSearch(){
         setCartQuantity(input.dataset.qtyProduct,input.dataset.qtyUnit,0);
       }else{
         const qty=Number(raw);
-        if(Number.isSafeInteger(qty)&&qty>0) setCartQuantity(input.dataset.qtyProduct,input.dataset.qtyUnit,qty);
+        if(Number.isSafeInteger(qty)&&qty>0){
+          setCartQuantity(input.dataset.qtyProduct,input.dataset.qtyUnit,qty);
+          if(cart.some(l=>l.key===input.dataset.qtyProduct+'_'+input.dataset.qtyUnit&&l.qty===qty))clearSearchAfterSelection('typing');
+        }
       }
     });
     input.addEventListener('change',()=>{
@@ -1292,7 +1343,12 @@ function renderProductSearch(){
         // Ook bij Android-toetsenborden die pas bij verlaten een change-event sturen.
         setCartQuantity(input.dataset.qtyProduct,input.dataset.qtyUnit,qty);
         if(qty===0)input.value='';
+        else if(cart.some(l=>l.key===input.dataset.qtyProduct+'_'+input.dataset.qtyUnit&&l.qty===qty))clearSearchAfterSelection('after-input');
       }
+    });
+    input.addEventListener('blur',()=>{if(pendingSaleSearchReset)clearSearchAfterSelection('after-input');});
+    input.addEventListener('keydown',e=>{
+      if(e.key==='Enter'){e.preventDefault();input.blur();}
     });
   });
   document.querySelectorAll('#productResults .sale-step').forEach(button=>button.addEventListener('click',()=>{
@@ -1301,6 +1357,7 @@ function renderProductSearch(){
     const next=Math.max(0,current+Number(button.dataset.step));
     input.value=next?String(next):'';
     setCartQuantity(input.dataset.qtyProduct,input.dataset.qtyUnit,next);
+    if(Number(button.dataset.step)>0&&next>0&&cart.some(l=>l.key===input.dataset.qtyProduct+'_'+input.dataset.qtyUnit&&l.qty===next))clearSearchAfterSelection();
   }));
 }
 
@@ -1339,8 +1396,71 @@ function cartLineForProduct(p,unit,qty){
     commission:p.commission||0,commissionBase:p.commissionBase||0,
     tpP12CommissionBase:p.tpP12CommissionBase||0,tpCrtCommissionBase:p.tpCrtCommissionBase||0,
     tpCommission:!!p.tpCommission,ob:p.ob||0,qty,unit,label,unitsPerSale,freePerCrt,
-    stockUnitsPerSale:unitsPerSale+freePerCrt
+    stockUnitsPerSale:unitsPerSale+freePerCrt,
+    mixCrtEnabled:p.category==='TOPPERS'&&p.mixCrtEnabled===true&&!p.crtFree,
+    mixCrtGroup:String(p.mixCrtGroup||'').trim().replace(/\s+/g,' ').toUpperCase(),
+    mixCrtPcs:Number(p.crtPcs||0),
+    mixCrtPrice:p.crtPrice==null?null:Number(p.crtPrice),
+    mixEachPrice:Number(p.price||0),
+    mixP12Price:p.p12Price==null?null:Number(p.p12Price)
   };
+}
+
+// A composite carton is a pricing adjustment, not a new product/stock line.
+function priceCart(lines){
+  const result=lines.map(l=>({...calcLine(l),mixPcs:0,mixAdjustment:0}));
+  const groups=new Map(),summaries=[];
+  const cents=n=>Math.round(Number(n)*100);
+  for(const [i,l] of lines.entries()){
+    const size=l.mixCrtPcs,price=l.mixCrtPrice;
+    if(!l.mixCrtEnabled||!l.mixCrtGroup||!Number.isSafeInteger(size)||size<1||
+       price===null||!Number.isFinite(price)||price<0||!Number.isSafeInteger(l.qty)||l.qty<1||
+       !['EACH','P12'].includes(l.unit)||!Number.isFinite(l.price)||l.price<0)continue;
+    if(!Number.isFinite(l.mixEachPrice)||l.mixEachPrice<0||
+       (l.mixP12Price!==null&&(!Number.isFinite(l.mixP12Price)||l.mixP12Price<0)))continue;
+    // A sealed P12 is never split. It can form a carton only when the carton
+    // contains a whole number of packs of twelve.
+    if(l.unit==='P12'&&size%12!==0)continue;
+    // Exact matching prices: even the same group and 72 PCS do not allow
+    // a combination if ANY configured sale price differs.
+    const key=JSON.stringify([l.mixCrtGroup,size,price,Number(l.ob||0),l.mixEachPrice,l.mixP12Price]);
+    if(!groups.has(key))groups.set(key,{name:l.mixCrtGroup,size,price:cents(price),indices:[]});
+    groups.get(key).indices.push(i);
+  }
+  for(const g of groups.values()){
+    const count=g.indices.reduce((n,i)=>n+lines[i].qty*lines[i].unitsPerSale,0);
+    const cartons=Math.floor(count/g.size);
+    if(!cartons)continue;
+    const matched=cartons*g.size,target=cartons*g.price;
+    if(!Number.isSafeInteger(matched)||!Number.isSafeInteger(target))continue;
+    let remaining=matched,allocated=0,normal=0;
+    // Allocate complete P12 packs before filling the remaining slots with EACH.
+    const order=g.indices.slice().sort((a,b)=>lines[b].unitsPerSale-lines[a].unitsPerSale||a-b);
+    for(const i of order){
+      const l=lines[i],units=l.unitsPerSale;
+      const qty=Math.min(l.qty,Math.floor(remaining/units));
+      if(!qty)continue;
+      const pcs=qty*units;
+      remaining-=pcs;
+      const nextAllocated=Math.round(target*(matched-remaining)/matched);
+      const portion=nextAllocated-allocated;
+      allocated=nextAllocated;
+      const standard=cents(l.price)*qty;
+      normal+=standard;
+      const adj=standard-portion;
+      const subtotal=(cents(l.price)*(l.qty-qty)+portion)/100;
+      const obAmount=subtotal*(Number(l.ob||0)/100);
+      result[i]={subtotal,obAmount,total:subtotal+obAmount,mixPcs:pcs,mixAdjustment:adj/100};
+    }
+    summaries.push({group:g.name,cartons,pcsPerCrt:g.size,cartonPrice:g.price/100,subtotal:target/100,adjustment:(normal-target)/100});
+  }
+  return {lines:result,summaries};
+}
+function mixSummaryText(summaries){
+  return (summaries||[]).map(g=>`<div>${g.cartons} × CRT ${esc(g.group)} (${g.pcsPerCrt} PCS per CRT) × ${money(g.cartonPrice)} = ${money(g.subtotal)} excl. OB</div>`).join('');
+}
+function mixLineNote(pcs,adjustment){
+  return pcs?`<div style="font-size:.85em;color:inherit">CRT-prijs: ${pcs} PCS${adjustment? ' • correctie '+(adjustment>0?'−':'+')+money(Math.abs(adjustment)):''}</div>`:'';
 }
 
 function reconcileOpenCart(){
@@ -1383,6 +1503,7 @@ function renderCart(){
   if(cart.length===0){empty.classList.remove('hidden');table.classList.add('hidden');}
   else{empty.classList.add('hidden');table.classList.remove('hidden');}
 
+  const pricing=priceCart(cart);
   body.innerHTML=cart.map((l,i)=>`
     <tr>
       <td><strong>${esc(l.code)}</strong></td>
@@ -1398,7 +1519,7 @@ function renderCart(){
         </div>
       </td>
       <td>${money(l.price)}</td>
-      <td>${money(l.price*l.qty)}</td>
+      <td>${money(pricing.lines[i].subtotal)}${mixLineNote(pricing.lines[i].mixPcs,pricing.lines[i].mixAdjustment)}</td>
       <td><button class="danger icon-btn" data-remove="${i}">X</button></td>
     </tr>
   `).join('');
@@ -1431,8 +1552,11 @@ function renderCart(){
     renderCart();
   });
 
-  const subtotal=cart.reduce((s,l)=>s+calcLine(l).subtotal,0);
-  const obTotal=cart.reduce((s,l)=>s+calcLine(l).obAmount,0);
+  const subtotal=pricing.lines.reduce((s,l)=>s+l.subtotal,0);
+  const obTotal=pricing.lines.reduce((s,l)=>s+l.obAmount,0);
+  const mixSummary=document.getElementById('truckMixSummary');
+  mixSummary.innerHTML=mixSummaryText(pricing.summaries);
+  mixSummary.classList.toggle('hidden',!pricing.summaries.length);
   document.getElementById('cartSubtotal').textContent=money(subtotal);
   document.getElementById('cartObTotal').textContent=money(obTotal);
   document.getElementById('cartTotal').textContent=money(subtotal+obTotal);
@@ -1472,8 +1596,9 @@ async function saveCurrentSale({printAfter=false}={}){
   const draft=cart.map(l=>({...l}));
   const newCustomerRef=customer.toLowerCase()!=='contant'&&!knownCustomer?doc(db,'customers',makeId('cust')):null;
 
-  const lines=draft.map(l=>{
-    const c=calcLine(l);
+  const pricing=priceCart(draft);
+  const lines=draft.map((l,i)=>{
+    const c=pricing.lines[i];
     return {
       productId:l.productId,code:l.code,name:l.name,price:l.price,commission:l.commission,ob:l.ob||0,qty:l.qty,
       unit:l.unit||'EACH',label:l.label||l.unit||'EACH',unitsPerSale:Number(l.unitsPerSale||1),
@@ -1481,6 +1606,7 @@ async function saveCurrentSale({printAfter=false}={}){
       freeQty:(l.unit==='CRT'?Number(l.qty||0)*Number(l.freePerCrt||0):0),
       stockPcs:Number(l.qty||0)*Number(l.stockUnitsPerSale||l.unitsPerSale||1),
       subtotal:c.subtotal,obAmount:c.obAmount,total:c.total,
+      mixPcs:c.mixPcs,mixAdjustment:c.mixAdjustment,
       commissionBaseUsed:(
         l.tpCommission && l.unit==='P12' ? Number(l.tpP12CommissionBase||0) :
         l.tpCommission && l.unit==='CRT' ? Number(l.tpCrtCommissionBase||0) :
@@ -1498,6 +1624,7 @@ async function saveCurrentSale({printAfter=false}={}){
   const sale={
     invoiceId:currentInvoiceId,invoiceNumber,date:today(),createdAt,customer,lines,
     subtotal,obTotal,total,
+    mixCartons:pricing.summaries,
     commissionTotal:lines.reduce((s,l)=>s+l.commissionAmount,0),
     createdBy:currentUser.email
   };
@@ -1540,8 +1667,9 @@ function printSavedInvoice(sale){
     <div><strong>Tijd:</strong> ${new Date(sale.createdAt).toLocaleTimeString('nl-NL',{hour:'2-digit',minute:'2-digit'})}</div>
   </div>
   <table><tr><th>Code</th><th>Product</th><th>Aantal</th><th>Prijs excl. OB</th><th>Bedrag</th></tr>
-  ${sale.lines.map(l=>`<tr><td>${esc(l.code)}</td><td>${esc(l.name)} (${esc(l.label||l.unit||'EACH')})</td><td>${l.qty}</td><td>${money(l.price)}</td><td>${money(l.subtotal)}</td></tr>${l.freeQty?`<tr><td></td><td>+ FREE</td><td>${l.freeQty}</td><td>CG 0.00</td><td>CG 0.00</td></tr>`:''}`).join('')}
+  ${sale.lines.map(l=>`<tr><td>${esc(l.code)}</td><td>${esc(l.name)} (${esc(l.label||l.unit||'EACH')})</td><td>${l.qty}</td><td>${money(l.price)}</td><td>${money(l.subtotal)}${mixLineNote(l.mixPcs,l.mixAdjustment)}</td></tr>${l.freeQty?`<tr><td></td><td>+ FREE</td><td>${l.freeQty}</td><td>CG 0.00</td><td>CG 0.00</td></tr>`:''}`).join('')}
   </table>
+  ${mixSummaryText(sale.mixCartons)}
   <hr>
   <p style="text-align:right"><strong>Subtotaal excl. OB:</strong> ${money(sale.subtotal)}</p>
   <p style="text-align:right"><strong>OB:</strong> ${money(sale.obTotal)}</p>
@@ -1593,7 +1721,7 @@ document.getElementById('historyDate').addEventListener('change',renderHistory);
 function renderHistory(){
   const date=document.getElementById('historyDate').value||today();
   const arr=sales.filter(s=>s.date===date).sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt)));
-  document.getElementById('salesHistory').innerHTML=arr.length?arr.map((s,i)=>`<div class="sale-card"><div class="sale-head"><span>${esc(s.invoiceNumber||'')} • ${esc(s.customer)}</span><span>${money(s.total)}</span></div><div>${new Date(s.createdAt).toLocaleDateString('nl-NL')} ${new Date(s.createdAt).toLocaleTimeString('nl-NL',{hour:'2-digit',minute:'2-digit'})}</div><div class="sale-lines">${s.lines.map(l=>`${esc(l.code)} — ${esc(l.name)} (${esc(l.label||l.unit||'EACH')}) × ${l.qty} = ${money(l.subtotal ?? (l.price*l.qty))} excl. OB${l.freeQty?`<br>+ FREE × ${l.freeQty} = CG 0.00`:''}`).join('<br>')}<br><strong>OB:</strong> ${money(s.obTotal||0)} • <strong>Totaal incl. OB:</strong> ${money(s.total)}</div><button type="button" class="secondary" data-truck-reprint="${i}">Bon opnieuw printen</button></div>`).join(''):'<div class="muted">Geen verkopen op deze datum.</div>';
+  document.getElementById('salesHistory').innerHTML=arr.length?arr.map((s,i)=>`<div class="sale-card"><div class="sale-head"><span>${esc(s.invoiceNumber||'')} • ${esc(s.customer)}</span><span>${money(s.total)}</span></div><div>${new Date(s.createdAt).toLocaleDateString('nl-NL')} ${new Date(s.createdAt).toLocaleTimeString('nl-NL',{hour:'2-digit',minute:'2-digit'})}</div><div class="sale-lines">${s.lines.map(l=>`${esc(l.code)} — ${esc(l.name)} (${esc(l.label||l.unit||'EACH')}) × ${l.qty} = ${money(l.subtotal ?? (l.price*l.qty))} excl. OB${mixLineNote(l.mixPcs,l.mixAdjustment)}${l.freeQty?`<br>+ FREE × ${l.freeQty} = CG 0.00`:''}`).join('<br>')}${mixSummaryText(s.mixCartons)}<br><strong>OB:</strong> ${money(s.obTotal||0)} • <strong>Totaal incl. OB:</strong> ${money(s.total)}</div><button type="button" class="secondary" data-truck-reprint="${i}">Bon opnieuw printen</button></div>`).join(''):'<div class="muted">Geen verkopen op deze datum.</div>';
   document.querySelectorAll('[data-truck-reprint]').forEach(b=>b.onclick=()=>printSavedInvoice(arr[Number(b.dataset.truckReprint)]));
 }
 

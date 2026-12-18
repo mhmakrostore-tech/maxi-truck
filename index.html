@@ -169,6 +169,7 @@
           <tbody id="cartBody"></tbody>
         </table>
       </div>
+      <div id="truckMixSummary" aria-live="polite" class="hidden" style="margin:10px 0;padding:10px;border:1px solid #16a34a;background:#dcfce7;color:#14532d;border-radius:8px;font-weight:700"></div>
       <div class="totals invoice-totals">
         <div><span>Subtotaal excl. OB:</span> <strong id="cartSubtotal">CG 0.00</strong></div>
         <div><span>OB:</span> <strong id="cartObTotal">CG 0.00</strong></div>
@@ -245,6 +246,15 @@
         <label class="checkbox-label">
           <input id="pCrtFree" type="checkbox">
           1 CRT = + 1 FREE
+        </label>
+        <label class="checkbox-label">
+          <input id="pMixCrt" type="checkbox">
+          CRT combineren (TOPPERS)
+        </label>
+        <label>Kartongroep
+          <input id="pMixCrtGroup" list="mixCrtGroupList" placeholder="bijv. TOPPERS 35GR" maxlength="80" autocomplete="off">
+          <datalist id="mixCrtGroupList"></datalist>
+          <small>Gebruik dezelfde groep; EACH-, P12- en CRT-prijzen en kartoninhoud moeten gelijk zijn.</small>
         </label>
         <label>Voorraad
           <input id="pStock" type="number" step="1" placeholder="0">
@@ -486,8 +496,8 @@
   <div id="truckReceiptContent"></div>
 </section>
 
-<script type="module" src="firebase-app.js?v=65-3"></script>
+<script type="module" src="firebase-app.js?v=65-5"></script>
 
-<script type="module" src="app.js?v=65-3"></script>
+<script type="module" src="app.js?v=65-5"></script>
 </body>
 </html>
