@@ -5,8 +5,8 @@ window.addEventListener('unhandledrejection',e=>{
 import {
   auth, db, googleProvider,
   signInWithPopup, signInWithEmailAndPassword, onAuthStateChanged, signOut,
-  collection, doc, getDocs, setDoc, addDoc, deleteDoc, updateDoc, query, where
-} from './firebase-app.js';
+  collection, doc, getDocs, setDoc, addDoc, deleteDoc, updateDoc, query, where, onSnapshot, writeBatch, increment
+} from './firebase-app.js?v=64-1';
 
 const ADMIN_EMAILS = new Set(['mh.makrostore@gmail.com','sales@maxi.com']);
 const TABLET_EMAIL = 'maxitrucktablet@maxitruck.local';
@@ -132,6 +132,7 @@ updateNetworkBadge();
 
 
 function showApp(user){
+  if(currentUser?.uid!==user.uid){stopLiveProducts();products=[];cart=[];catalogReady=false;}
   currentUser=user;
   const userEmail=String(user.email||'').toLowerCase();
   currentRole = ADMIN_EMAILS.has(userEmail) ? 'admin' : (userEmail === TABLET_EMAIL ? 'sales' : null);
@@ -149,10 +150,13 @@ function showApp(user){
   document.getElementById('userBadge').textContent = user.email + ' • ' + (currentRole==='admin'?'Beheerder':'Verkoop');
 
   applyRoleUI();
+  startLiveProducts();
   loadAll();
 }
 
 function hideApp(){
+  stopLiveProducts();
+  currentUser=null;currentRole=null;catalogReady=false;products=[];cart=[];
   document.getElementById('authGate').classList.remove('hidden');
   document.getElementById('appHeader').classList.add('hidden');
   document.getElementById('appTabs').classList.add('hidden');
@@ -214,15 +218,15 @@ document.getElementById('logoutBtn').onclick=()=>signOut(auth);
 onAuthStateChanged(auth,user=>user?showApp(user):hideApp());
 
 async function loadAll(){
-  await Promise.all([loadProducts(),loadCustomers(),loadSales(),loadRestockHistory()]);
+  // Producten hebben hun eigen live listener, ook als een andere collectie
+  // niet geladen kan worden. De catalogus mag daar niet op wachten.
+  const user=currentUser;
+  const results=await Promise.allSettled([loadCustomers(),loadSales(),loadRestockHistory()]);
+  if(currentUser!==user)return;
+  results.forEach(r=>{if(r.status==='rejected')console.warn('Gegevens laden mislukt:',r.reason);});
   rememberAutoSyncState();
   renderAll();
   await showPendingPriceChanges();
-}
-
-async function loadProducts(){
-  const snap=await getDocs(collection(db,'products'));
-  products=snap.docs.map(d=>({id:d.id,...d.data()}));
 }
 async function loadCustomers(){
   const snap=await getDocs(collection(db,'customers'));
@@ -258,13 +262,110 @@ function dataSignature(arr, fields){
     .join('||');
 }
 
-function currentProductSignature(){
-  return dataSignature(products,[
-    'id','code','name','category','price','p12Price','qtyPrice1Qty','qtyPrice1Price',
-    'qtyPrice2Qty','qtyPrice2Price','crtPrice','crtPcs','crtFree','stock',
-    'commission','commissionBase','tpP12CommissionBase','tpCrtCommissionBase',
-    'tpCommission','ob','photo'
-  ]);
+const productFields=[
+  'id','code','name','category','price','p12Price','qtyPrice1Qty','qtyPrice1Price',
+  'qtyPrice2Qty','qtyPrice2Price','crtPrice','crtPcs','crtFree','stock',
+  'commission','commissionBase','tpP12CommissionBase','tpCrtCommissionBase',
+  'tpCommission','ob','photo','hiddenFromSales'
+];
+const saleProductFields=productFields.filter(f=>f!=='stock');
+function productSignature(list){return dataSignature(list,productFields);}
+function currentProductSignature(){return productSignature(products);}
+
+// Eén live Firestore-bron voor beide beheerders en de verkooptablet.
+// Elke snapshot vervangt de hele catalogus: verwijderde documenten kunnen
+// daardoor niet als oude producten blijven hangen. Offline cache blijft actief.
+let liveProductsUnsubscribe=null;
+let liveProductsRetry=null;
+let liveProductsGeneration=0;
+let catalogReady=false;
+
+function stopLiveProducts(){
+  liveProductsGeneration++;
+  if(liveProductsUnsubscribe)liveProductsUnsubscribe();
+  liveProductsUnsubscribe=null;
+  if(liveProductsRetry!==null)clearTimeout(liveProductsRetry);
+  liveProductsRetry=null;
+}
+
+function startLiveProducts(){
+  if(!currentUser||!currentRole||liveProductsUnsubscribe)return;
+  if(liveProductsRetry!==null){clearTimeout(liveProductsRetry);liveProductsRetry=null;}
+  const generation=++liveProductsGeneration;
+  liveProductsUnsubscribe=onSnapshot(collection(db,'products'),{includeMetadataChanges:true},snap=>{
+    if(generation!==liveProductsGeneration||!currentUser)return;
+    const first=!catalogReady;
+    catalogReady=true;
+    const next=snap.docs.map(d=>({...d.data(),id:d.id}));
+    applyProductList(next,{first,remote:!snap.metadata.hasPendingWrites});
+  },error=>{
+    if(generation!==liveProductsGeneration)return;
+    liveProductsUnsubscribe=null;
+    console.warn('Live productensynchronisatie mislukt:',error);
+    showToast('Producten synchroniseren niet. Controleer de verbinding en toegang.');
+    liveProductsRetry=setTimeout(()=>{
+      liveProductsRetry=null;
+      if(navigator.onLine)startLiveProducts();
+    },15000);
+  });
+}
+
+function refreshLiveProductConnection(){
+  if(currentUser&&navigator.onLine&&!liveProductsUnsubscribe)startLiveProducts();
+}
+
+// Laat een actief voorraadveld intact totdat de beheerder klaar is met
+// typen. De tablet-catalogus en overige tabellen verversen wel direct.
+const pendingAdminRefresh=new WeakSet();
+function refreshAfterEditing(input,refresh){
+  if(pendingAdminRefresh.has(input))return;
+  pendingAdminRefresh.add(input);
+  input.addEventListener('blur',()=>{
+    pendingAdminRefresh.delete(input);
+    if(currentRole==='admin')queueMicrotask(refresh);
+  },{once:true});
+}
+function refreshRestockKeepingDrafts(){
+  const drafts=new Map([...document.querySelectorAll('[data-restock]')].filter(e=>e.value!=='').map(e=>[e.dataset.restock,e.value]));
+  renderRestock();
+  document.querySelectorAll('[data-restock]').forEach(e=>{
+    if(drafts.has(e.dataset.restock)){
+      e.value=drafts.get(e.dataset.restock);
+      e.dispatchEvent(new Event('input'));
+    }
+  });
+}
+function renderSyncedCatalog({salesChanged,cartChanged}){
+  const active=document.activeElement;
+  const saleFocus=active?.matches?.('[data-qty-product]')?{product:active.dataset.qtyProduct,unit:active.dataset.qtyUnit}:null;
+  if(currentRole==='admin'){
+    if(active?.matches?.('[data-stock-id]'))refreshAfterEditing(active,renderProducts);
+    else renderProducts();
+    if(active?.matches?.('[data-current-stock],[data-restock]'))refreshAfterEditing(active,refreshRestockKeepingDrafts);
+    else refreshRestockKeepingDrafts();
+    renderNegativeStockAlert();
+  }
+  if(salesChanged)renderProductSearch();
+  if(cartChanged)renderCart();
+  if(salesChanged&&saleFocus){
+    const input=[...document.querySelectorAll('[data-qty-product]')].find(e=>e.dataset.qtyProduct===saleFocus.product&&e.dataset.qtyUnit===saleFocus.unit);
+    if(input)input.focus({preventScroll:true});
+  }
+}
+
+function applyProductList(next,{first=false,remote=false}={}){
+  const nextSig=productSignature(next);
+  if(!first&&nextSig===currentProductSignature())return;
+  const previousProducts=products;
+  const salesChanged=first||dataSignature(next,saleProductFields)!==dataSignature(previousProducts,saleProductFields);
+  products=next;
+  autoSyncProductSig=nextSig;
+  const changes=salePrintBusy?{changed:false,removed:0}:reconcileOpenCart();
+  renderSyncedCatalog({salesChanged,cartChanged:changes.changed});
+  if(!first&&remote&&currentRole==='sales'&&(salesChanged||changes.changed)){
+    showToast(changes.removed?'Product gewijzigd of verwijderd uit de factuur. Controleer de winkelmand.':
+      changes.changed?'Product gewijzigd. Factuur automatisch bijgewerkt.':'Producten automatisch bijgewerkt.');
+  }
 }
 
 function currentCustomerSignature(){
@@ -286,36 +387,20 @@ async function autoSyncFromFirestore(){
   autoSyncBusy=true;
 
   try{
-    const [productSnap,customerSnap,salesSnap]=await Promise.all([
-      getDocs(collection(db,'products')),
+    const user=currentUser;
+    const [customerSnap,salesSnap]=await Promise.all([
       getDocs(collection(db,'customers')),
       getDocs(collection(db,'sales'))
     ]);
-
-    const newProducts=productSnap.docs.map(d=>({id:d.id,...d.data()}));
+    if(currentUser!==user)return;
     const newCustomers=customerSnap.docs.map(d=>({id:d.id,...d.data()}));
     const newSales=salesSnap.docs.map(d=>({id:d.id,...d.data()}));
 
-    const productSig=dataSignature(newProducts,[
-      'id','code','name','category','price','p12Price','qtyPrice1Qty','qtyPrice1Price',
-      'qtyPrice2Qty','qtyPrice2Price','crtPrice','crtPcs','crtFree','stock',
-      'commission','commissionBase','tpP12CommissionBase','tpCrtCommissionBase',
-      'tpCommission','ob','photo'
-    ]);
     const customerSig=dataSignature(newCustomers,['id','name']);
     const salesSig=dataSignature(newSales,['id','invoiceNumber','date','createdAt','customer','total']);
 
-    const productsChanged=productSig!==autoSyncProductSig;
     const customersChanged=customerSig!==autoSyncCustomerSig;
     const salesChanged=salesSig!==autoSyncSalesSig;
-
-    if(productsChanged){
-      products=newProducts;
-      autoSyncProductSig=productSig;
-      renderProducts();
-      renderProductSearch();
-      renderRestock();
-    }
 
     if(customersChanged){
       customers=newCustomers;
@@ -331,7 +416,7 @@ async function autoSyncFromFirestore(){
       renderClosing();
     }
 
-    if(productsChanged || customersChanged || salesChanged){
+    if(customersChanged || salesChanged){
       showToast('Wijzigingen automatisch bijgewerkt.');
     }
   }catch(e){
@@ -341,12 +426,13 @@ async function autoSyncFromFirestore(){
   }
 }
 
-// Controleert automatisch op wijzigingen van de beheerder.
-// Geen handmatige refresh meer nodig op de verkoop/tablet.
+// Producten synchroniseren live; de bestaande klant- en verkoophistorie
+// blijft periodiek verversen.
 setInterval(autoSyncFromFirestore,5000);
-window.addEventListener('focus',autoSyncFromFirestore);
+window.addEventListener('focus',()=>{refreshLiveProductConnection();autoSyncFromFirestore();});
+window.addEventListener('online',()=>{refreshLiveProductConnection();autoSyncFromFirestore();});
 document.addEventListener('visibilitychange',()=>{
-  if(!document.hidden) autoSyncFromFirestore();
+  if(!document.hidden){refreshLiveProductConnection();autoSyncFromFirestore();}
 });
 
 function renderAll(){
@@ -904,13 +990,17 @@ document.getElementById('saveProductBtn').onclick=async()=>{
   if(data.qtyPrice2Qty!==null && data.qtyPrice2Qty<2){showToast('Aantalprijs 2 moet minimaal 2 zijn.');return;}
   if(data.crtPrice===null){data.crtPcs=null;data.crtFree=false;}
   const effectiveId=id || document.getElementById('productId').value;
-  if(effectiveId){
-    await setDoc(doc(db,'products',effectiveId),data);
-    products=products.map(p=>p.id===effectiveId?{...p,id:effectiveId,...data}:p);
-  }else{
-    const ref=await addDoc(collection(db,'products'),data);
-    products.push({id:ref.id,...data});
-  }
+  try{
+    if(effectiveId){
+      // updateDoc behoudt o.a. hiddenFromSales en maakt een op een andere pc
+      // verwijderd product niet onbedoeld opnieuw aan.
+      await updateDoc(doc(db,'products',effectiveId),data);
+      if(!liveProductsUnsubscribe)applyProductList(products.map(p=>p.id===effectiveId?{...p,...data}:p));
+    }else{
+      const ref=await addDoc(collection(db,'products'),data);
+      if(!liveProductsUnsubscribe&&!products.some(p=>p.id===ref.id))applyProductList([...products,{id:ref.id,...data}]);
+    }
+  }catch(e){showToast('Product opslaan mislukt: '+e.message);return;}
   if(oldProduct){
     const eachChanged=Number(oldProduct.price)!==Number(data.price);
     const oldCrt=oldProduct.crtPrice==null?null:Number(oldProduct.crtPrice);
@@ -937,7 +1027,6 @@ document.getElementById('saveProductBtn').onclick=async()=>{
       });
     }
   }
-  await loadProducts();
   autoSyncProductSig=currentProductSignature();
   resetProductForm();
   renderProducts();
@@ -956,7 +1045,7 @@ function renderProducts(){
     <td>${p.photo?`<img class="product-thumb" src="${p.photo}" alt="">`:''}</td>
 
     <td><strong>${esc(p.code)}</strong></td>
-    <td>${currentRole==='admin'?`<button class="icon-btn admin-edit-btn" data-edit="${p.id}">Bewerken</button>`:''}</td>
+    <td>${currentRole==='admin'?`<button class="icon-btn admin-edit-btn" data-edit="${esc(p.id)}">Bewerken</button> <button type="button" class="danger icon-btn" data-delete-product="${esc(p.id)}">Verwijderen</button>`:''}</td>
     <td>${currentRole==='admin'?`<button class="icon-btn admin-visibility-btn ${p.hiddenFromSales?'admin-show-btn':'admin-hide-btn'}" data-toggle-hidden="${p.id}" title="Klik om zichtbaarheid te veranderen">${p.hiddenFromSales?'Nee':'Ja'}</button>`:(p.hiddenFromSales?'Nee':'Ja')}</td>
     <td class="${Number(p.stock)<0?'admin-negative-stock':''}">${currentRole==='admin'?`<input type="number" step="1" class="admin-stock-input ${Number(p.stock)<0?'admin-negative-stock':''}" data-stock-id="${p.id}" value="${Number(p.stock)||0}" aria-label="Voorraad van ${esc(p.name)} aanpassen" title="Wijzig voorraad en druk Enter of klik buiten het vak">`:p.stock}</td>
     <td class="admin-product-name" title="${esc(p.name)}">${esc(p.name)}</td>
@@ -971,16 +1060,31 @@ function renderProducts(){
     
 
   </tr>`).join(''):'<tr><td colspan="12" class="muted">Geen producten.</td></tr>';
-  body.addEventListener('click', e=>{
+  body.onclick=e=>{
     const row=e.target.closest('tr.admin-product-row');
     if(!row || !body.contains(row))return;
     body.querySelectorAll('tr.admin-product-row.is-selected').forEach(r=>r.classList.remove('is-selected'));
     row.classList.add('is-selected');
-  });
+  };
   body.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>{
     const p=products.find(x=>x.id===b.dataset.edit); if(!p)return;
     fillProductForm(p);
     window.scrollTo({top:0,behavior:'smooth'});
+  });
+  body.querySelectorAll('[data-delete-product]').forEach(b=>b.onclick=async()=>{
+    if(currentRole!=='admin'||b.disabled)return;
+    const id=b.dataset.deleteProduct;
+    const p=products.find(x=>x.id===id);
+    if(!p)return;
+    if(!confirm('Product verwijderen: '+p.name+' ('+p.code+')? Het verdwijnt ook van de verkooptablet. Eerdere facturen blijven bewaard.'))return;
+    b.disabled=true;
+    try{
+      await deleteDoc(doc(db,'products',id));
+      if(!liveProductsUnsubscribe)applyProductList(products.filter(x=>x.id!==id));
+      if(document.getElementById('productId').value===id)resetProductForm();
+      showToast('Product verwijderd.');
+    }catch(e){showToast('Verwijderen mislukt: '+e.message);}
+    finally{b.disabled=false;}
   });
   body.querySelectorAll('[data-stock-id]').forEach(input=>{
     const p=products.find(x=>x.id===input.dataset.stockId);
@@ -1133,87 +1237,64 @@ function setCartQuantity(id,unit,qty){
   else addToCart(id,unit,qty);
 }
 
+function cartLineForProduct(p,unit,qty){
+  if(!p||p.hiddenFromSales===true)return null;
+  let unitsPerSale=1,unitPrice=Number(p.price||0),freePerCrt=0,label='EACH';
+  if(unit==='P12'){
+    if(p.p12Price==null)return null;
+    unitsPerSale=12;unitPrice=Number(p.p12Price);label='P12';
+  }else if(unit==='DEAL1'||unit==='DEAL2'){
+    const count=unit==='DEAL1'?p.qtyPrice1Qty:p.qtyPrice2Qty;
+    const price=unit==='DEAL1'?p.qtyPrice1Price:p.qtyPrice2Price;
+    if(count==null||price==null)return null;
+    unitsPerSale=Number(count);unitPrice=Number(price);label=`${unitsPerSale} EACH`;
+  }else if(unit==='CRT'){
+    if(p.crtPrice==null||!Number.isFinite(Number(p.crtPrice))||Number(p.crtPrice)<0)return null;
+    unitsPerSale=Math.floor(Number(p.crtPcs));
+    if(!Number.isFinite(unitsPerSale)||unitsPerSale<1)return null;
+    unitPrice=Number(p.crtPrice);freePerCrt=p.crtFree?1:0;label='CRT';
+  }else if(unit!=='EACH'){return null;}
+  if(!Number.isFinite(unitPrice)||unitPrice<0||!Number.isFinite(unitsPerSale)||unitsPerSale<1)return null;
+  return {
+    key:p.id+'_'+unit,productId:p.id,code:p.code,name:p.name,price:unitPrice,
+    commission:p.commission||0,commissionBase:p.commissionBase||0,
+    tpP12CommissionBase:p.tpP12CommissionBase||0,tpCrtCommissionBase:p.tpCrtCommissionBase||0,
+    tpCommission:!!p.tpCommission,ob:p.ob||0,qty,unit,label,unitsPerSale,freePerCrt,
+    stockUnitsPerSale:unitsPerSale+freePerCrt
+  };
+}
+
+function reconcileOpenCart(){
+  let changed=false,removed=0;
+  const byId=new Map(products.map(p=>[p.id,p]));
+  const next=[];
+  for(const old of cart){
+    const updated=cartLineForProduct(byId.get(old.productId),old.unit||'EACH',old.qty);
+    if(!updated){removed++;changed=true;continue;}
+    // Laat een ongewijzigde regel intact, inclusief de ingevoerde hoeveelheid.
+    if(Object.keys(updated).some(key=>updated[key]!==old[key])){next.push(updated);changed=true;}
+    else next.push(old);
+  }
+  if(changed)cart=next;
+  return {changed,removed};
+}
+
 function addToCart(id,unit='EACH',requestedQty=1){
   const p=products.find(x=>x.id===id);
-  if(!p){showToast('Product niet gevonden.');return;}
-
+  if(!p||p.hiddenFromSales===true){showToast('Product niet beschikbaar.');return;}
   const addQty=Math.max(1,Math.floor(Number(requestedQty)||1));
-  let unitsPerSale=1;
-  let unitPrice=Number(p.price||0);
-  let freePerCrt=0;
-  let label='EACH';
-
-  if(unit==='P12'){
-    if(p.p12Price==null){showToast('P12-prijs is niet ingesteld.');return;}
-    unitsPerSale=12;
-    unitPrice=Number(p.p12Price);
-    label='P12';
-  }else if(unit==='DEAL1'){
-    if(p.qtyPrice1Qty==null || p.qtyPrice1Price==null){showToast('Aantalprijs 1 is niet ingesteld.');return;}
-    unitsPerSale=Number(p.qtyPrice1Qty);
-    unitPrice=Number(p.qtyPrice1Price);
-    label=`${unitsPerSale} EACH`;
-  }else if(unit==='DEAL2'){
-    if(p.qtyPrice2Qty==null || p.qtyPrice2Price==null){showToast('Aantalprijs 2 is niet ingesteld.');return;}
-    unitsPerSale=Number(p.qtyPrice2Qty);
-    unitPrice=Number(p.qtyPrice2Price);
-    label=`${unitsPerSale} EACH`;
-  }else if(unit==='CRT'){
-    const crtPrice=Number(p.crtPrice);
-    const crtPcs=Math.floor(Number(p.crtPcs));
-    if(!Number.isFinite(crtPrice) || crtPrice<0){
-      showToast('CRT-prijs ontbreekt bij dit product.');
-      return;
-    }
-    if(!Number.isFinite(crtPcs) || crtPcs<1){
-      showToast('Vul bij Producten eerst PCS per CRT in.');
-      return;
-    }
-    unitsPerSale=crtPcs;
-    unitPrice=crtPrice;
-    freePerCrt=p.crtFree?1:0;
-    label='CRT';
-  }
-
-  const stockUnitsPerSale=unitsPerSale+freePerCrt;
   const key=id+'_'+unit;
   const existing=cart.find(x=>x.key===key);
   const newQty=(existing?Number(existing.qty||0):0)+addQty;
-  const pcsNeeded=newQty*stockUnitsPerSale;
-
-
-  if(existing){
-    existing.qty=newQty;
-  }else{
-    cart.push({
-      key,
-      productId:p.id,
-      code:p.code,
-      name:p.name,
-      price:unitPrice,
-      commission:p.commission||0,
-      commissionBase:p.commissionBase||0,
-      tpP12CommissionBase:p.tpP12CommissionBase||0,
-      tpCrtCommissionBase:p.tpCrtCommissionBase||0,
-      tpCommission:!!p.tpCommission,
-      ob:p.ob||0,
-      qty:addQty,
-      unit,
-      label,
-      unitsPerSale,
-      freePerCrt,
-      stockUnitsPerSale
-    });
+  const line=cartLineForProduct(p,unit,newQty);
+  if(!line){
+    showToast(unit==='CRT'?'Vul bij Producten eerst de CRT-prijs en PCS per CRT in.':unit+'-prijs of aantal is niet ingesteld.');
+    return;
   }
-
+  if(existing)cart[cart.indexOf(existing)]=line;
+  else cart.push(line);
   renderCart();
-
-
-
-  if(unit==='CRT'){
-    showToast(`${addQty} CRT toegevoegd aan de factuur.`);
-  }
-
+  if(unit==='CRT')showToast(`${addQty} CRT toegevoegd aan de factuur.`);
 }
 function renderCart(){
   const body=document.getElementById('cartBody');
@@ -1296,14 +1377,16 @@ function nextInvoiceNumber(){
 }
 
 async function saveCurrentSale({printAfter=false}={}){
+  if(!catalogReady){showToast('Producten worden nog geladen. Probeer opnieuw.');return null;}
   if(cart.length===0){showToast('Voeg eerst producten toe.');return null;}
-  const customer=document.getElementById('saleCustomer').value.trim()||'Contant';
-
-  for(const l of cart){
-    const p=products.find(x=>x.id===l.productId);
-    const pcsNeeded=Number(l.qty||0)*Number(l.stockUnitsPerSale||l.unitsPerSale||1);
-    if(!p){showToast('Product niet gevonden: '+l.name);return null;}
+  const adjusted=reconcileOpenCart();
+  if(adjusted.changed){
+    renderProductSearch();renderCart();
+    showToast('Producten zijn gewijzigd. Controleer de factuur en print opnieuw.');
+    return null;
   }
+  const customer=document.getElementById('saleCustomer').value.trim()||'Contant';
+  const draft=cart.map(l=>({...l}));
 
   if(customer!=='Contant' && !customers.some(c=>c.name.toLowerCase()===customer.toLowerCase())){
     const cref=doc(db,'customers',makeId('cust'));
@@ -1311,7 +1394,7 @@ async function saveCurrentSale({printAfter=false}={}){
     customers.push({id:cref.id,name:customer}); renderCustomersDatalist();
   }
 
-  const lines=cart.map(l=>{
+  const lines=draft.map(l=>{
     const c=calcLine(l);
     return {
       productId:l.productId,code:l.code,name:l.name,price:l.price,commission:l.commission,ob:l.ob||0,qty:l.qty,
@@ -1341,15 +1424,17 @@ async function saveCurrentSale({printAfter=false}={}){
     createdBy:currentUser.email
   };
 
-  await setDoc(doc(db,'sales',currentInvoiceId),sale);
+  const batch=writeBatch(db);
+  batch.set(doc(db,'sales',currentInvoiceId),sale);
+  const stockDeltas=new Map();
+  for(const l of lines)stockDeltas.set(l.productId,(stockDeltas.get(l.productId)||0)+Number(l.stockPcs||l.qty||0));
+  for(const [id,pcs] of stockDeltas)batch.update(doc(db,'products',id),{stock:increment(-pcs)});
+  // Bij gelijktijdig verwijderen weigert Firestore de hele batch, zodat geen
+  // factuur zonder bijbehorende voorraadmutatie kan ontstaan.
+  await batch.commit();
   const idx=sales.findIndex(s=>s.id===currentInvoiceId);
   if(idx>=0) sales[idx]={id:currentInvoiceId,...sale}; else sales.push({id:currentInvoiceId,...sale});
-
-  for(const l of lines){
-    const p=products.find(x=>x.id===l.productId);
-    p.stock-=Number(l.stockPcs||l.qty||0);
-    await updateDoc(doc(db,'products',p.id),{stock:p.stock});
-  }
+  if(!liveProductsUnsubscribe)applyProductList(products.map(p=>stockDeltas.has(p.id)?{...p,stock:Number(p.stock||0)-stockDeltas.get(p.id)}:p));
 
   const printable={...sale};
   cart=[]; currentInvoiceId=makeId('inv');
@@ -1391,7 +1476,11 @@ document.getElementById('printSaleBtn').onclick=async()=>{
   btn.disabled=true;
   try { await saveCurrentSale({printAfter:true}); }
   catch(err){console.error('Verkoop opslaan/printen mislukt:',err);showToast('Opslaan mislukt. Probeer opnieuw; controleer eerst verkoopgeschiedenis.');}
-  finally {salePrintBusy=false;btn.disabled=false;}
+  finally {
+    salePrintBusy=false;btn.disabled=false;
+    const adjusted=reconcileOpenCart();
+    if(adjusted.changed){renderProductSearch();renderCart();}
+  }
 };
 
 document.getElementById('historyDate').value=today();

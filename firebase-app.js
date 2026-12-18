@@ -7,7 +7,7 @@ import {
 import {
   initializeFirestore, getFirestore, persistentLocalCache, persistentMultipleTabManager,
   collection, doc, getDocs, setDoc, addDoc, deleteDoc, updateDoc,
-  query, where, orderBy
+  query, where, orderBy, onSnapshot, writeBatch, increment
 } from 'https://www.gstatic.com/firebasejs/12.1.0/firebase-firestore.js';
 
 export const firebaseConfig = {
@@ -37,5 +37,5 @@ export const googleProvider = new GoogleAuthProvider();
 
 export {
   signInWithPopup, signInWithEmailAndPassword, onAuthStateChanged, signOut,
-  collection, doc, getDocs, setDoc, addDoc, deleteDoc, updateDoc, query, where, orderBy
+  collection, doc, getDocs, setDoc, addDoc, deleteDoc, updateDoc, query, where, orderBy, onSnapshot, writeBatch, increment
 };
