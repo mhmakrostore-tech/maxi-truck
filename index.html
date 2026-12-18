@@ -48,6 +48,47 @@
     #closingLedgerTableWrap,#creditList,#creditDailyPayments{overflow-x:auto}
     #closingLedgerTableWrap table{min-width:720px}
     #creditList table{min-width:680px}
+      /* Sales: keep the order accessible on tablets, even with older style.css. */
+    #view-sale.active #invoiceCard { display:block !important; position:relative !important; inset:auto !important; transform:none !important; visibility:visible !important; opacity:1 !important; width:auto !important; max-height:none !important; overflow:visible !important; }
+    #invoiceCard .table-wrap { overflow-x:auto; }
+    #truckCartJump { display:none; position:fixed; left:14px; bottom:14px; z-index:4900; min-height:48px; padding:10px 16px; background:#166534; color:white; border:0; border-radius:10px; box-shadow:0 3px 12px #0004; cursor:pointer; font-weight:700; }
+    #view-sale.active #truckCartJump { display:block; }
+    #view-sale.active { padding-bottom:80px; }
+    /* Tablet: search and open category buttons stay at the lower right. */
+    #truckSalesQuickNav { display:none; position:fixed; right:14px; bottom:78px; width:140px; z-index:4900; padding:7px; border:1px solid #d1d5db; border-radius:12px; background:#fff; box-shadow:0 4px 15px #0003; box-sizing:border-box; }
+    #view-sale.active #truckSalesQuickNav { display:grid; gap:7px; }
+    #truckSalesQuickNav button { min-height:44px; width:100%; padding:8px 10px; border:1px solid #cbd5e1; border-radius:7px; background:#f1f5f9; color:#111827; font-size:14px; font-weight:700; cursor:pointer; }
+    #truckSalesQuickNav #truckSearchJump { background:#1d4ed8; color:white; border-color:#1d4ed8; }
+    #truckSalesQuickNav .sale-category-button.active { background:#166534; border-color:#166534; color:white; }
+    #truckSalesQuickNav #saleCategoryButtons { display:grid; gap:5px; max-height:45vh; overflow:auto; }
+    @media(min-width:760px) { #view-sale.active { padding-right:160px; box-sizing:border-box; } }
+    @media(max-width:759px) {
+      #view-sale.active { padding-bottom:144px; }
+      #truckSalesQuickNav { left:10px; right:10px; bottom:74px; width:auto; }
+      #view-sale.active #truckSalesQuickNav { display:flex; align-items:center; }
+      #truckSalesQuickNav #truckSearchJump { width:auto; flex-shrink:0; }
+      #truckSalesQuickNav #saleCategoryButtons { display:flex; overflow-x:auto; max-height:none; flex:1; }
+      #truckSalesQuickNav #saleCategoryButtons button { width:auto; flex:0 0 auto; }
+    }
+    #truckCustomerSuggestions { position:absolute; top:100%; left:0; right:0; z-index:100; max-height:260px; overflow:auto; background:white; border:1px solid #cbd5e1; border-radius:8px; box-shadow:0 5px 14px #0002; }
+    #truckCustomerSuggestions button { display:block; width:100%; min-height:42px; padding:8px 12px; text-align:left; background:white; color:#111827; border:0; border-bottom:1px solid #e5e7eb; border-radius:0; cursor:pointer; }
+    #truckCustomerSuggestions button:hover,#truckCustomerSuggestions button:focus-visible { background:#e0f2fe; }
+
+    #truckReceiptPanel { display:none; position:fixed; inset:0; z-index:10000; overflow:auto; background:white; color:black; padding:16px; }
+    #truckReceiptPanel.receipt-open { display:block; }
+    #truckReceiptPanel table { width:100%; border-collapse:collapse; }
+    #truckReceiptPanel th,#truckReceiptPanel td { text-align:left; padding:5px 3px; border-bottom:1px solid #ddd; }
+    #truckReceiptPanel .invoice-copy { margin:0 auto 20px; max-width:720px; }
+    #truckReceiptActions { position:sticky; top:0; display:flex; gap:12px; padding:10px; background:white; border-bottom:1px solid #ddd; margin-bottom:12px; }
+    @media print {
+      body.truck-receipt-print > :not(#truckReceiptPanel) { display:none !important; }
+      body.truck-receipt-print { background:white !important; color:black !important; margin:0 !important; padding:0 !important; }
+      body.truck-receipt-print #truckReceiptPanel { display:block !important; position:static !important; overflow:visible !important; padding:0 !important; }
+      #truckReceiptActions { display:none !important; }
+      #truckReceiptPanel .invoice-copy { max-width:none; margin:0; }
+      #truckReceiptPanel .invoice-copy + .invoice-copy { break-before:page; page-break-before:always; }
+      #truckReceiptPanel tr { break-inside:avoid; }
+    }
   </style>
 </head>
 <body>
@@ -95,17 +136,19 @@
     <div class="card">
       <h2>Nieuwe verkoop</h2>
       <div class="grid2">
-        <label>Klant
-          <input id="saleCustomer" list="customerList" placeholder="Typ klantnaam">
+        <div id="truckCustomerLookup" style="position:relative">
+          <label for="saleCustomer">Klant</label>
+          <input id="saleCustomer" autocomplete="off" placeholder="Typ klantnaam" style="width:100%;box-sizing:border-box" aria-autocomplete="list" aria-controls="truckCustomerSuggestions">
           <datalist id="customerList"></datalist>
-        </label>
+          <div id="truckCustomerSuggestions" class="hidden" aria-label="Gevonden klanten"></div>
+        </div>
         <label>Zoek product
           <div style="display:grid;grid-template-columns:1fr auto;gap:8px">
             <input id="productSearch" autocomplete="off" placeholder="Typ naam, eerste letters of code">
             <button id="clearProductSearchBtn" type="button" class="secondary">Wissen</button>
           </div>
         </label>
-        <label>Categorie
+        <label hidden style="display:none">Categorie
           <select id="saleCategoryFilter">
             <option value="">ALLE CATEGORIEËN</option>
             <option value="CANDY">CANDY</option>
@@ -118,7 +161,7 @@
     </div>
 
     <div class="card" id="invoiceCard">
-      <h2>Winkelmand / Factuur</h2>
+      <h2>Besteloverzicht / Factuur</h2>
       <div id="cartEmpty" class="muted">Nog geen producten toegevoegd.</div>
       <div class="table-wrap">
         <table id="cartTable" class="hidden">
@@ -138,9 +181,14 @@
     </div>
 
     <div class="card">
-      <h2>Producten</h2>
+      <h2 id="truckCatalogHeading">Producten</h2>
       <div id="productResults" class="product-results"></div>
     </div>
+    <nav id="truckSalesQuickNav" aria-label="Zoeken en categorieën">
+      <button id="truckSearchJump" type="button">🔍 Zoeken</button>
+      <div id="saleCategoryButtons" aria-label="Categorieën"></div>
+    </nav>
+    <button id="truckCartJump" type="button" aria-label="Naar besteloverzicht">Besteloverzicht (<span id="cartCount">0</span>) • <span id="truckCartAmount">CG 0.00</span></button>
   </section>
 
   <section id="view-products" class="view">
@@ -430,8 +478,16 @@
 <button id="backToTopBtn" type="button" aria-label="Naar boven" title="Naar boven">↑</button>
 
 
-<script type="module" src="firebase-app.js?v=65-1"></script>
+<section id="truckReceiptPanel" aria-label="Opgeslagen factuur" aria-hidden="true">
+  <div id="truckReceiptActions">
+    <button type="button" id="truckReceiptPrint">Bon printen</button>
+    <button type="button" id="truckReceiptClose" class="secondary">Sluiten</button>
+  </div>
+  <div id="truckReceiptContent"></div>
+</section>
 
-<script type="module" src="app.js?v=65-1"></script>
+<script type="module" src="firebase-app.js?v=65-3"></script>
+
+<script type="module" src="app.js?v=65-3"></script>
 </body>
 </html>

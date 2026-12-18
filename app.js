@@ -6,7 +6,7 @@ import {
   auth, db, googleProvider,
   signInWithPopup, signInWithEmailAndPassword, onAuthStateChanged, signOut,
   collection, doc, getDocs, getDocsFromServer, runTransaction, setDoc, addDoc, deleteDoc, updateDoc, query, where, onSnapshot, writeBatch, increment
-} from './firebase-app.js?v=65-1';
+} from './firebase-app.js?v=65-3';
 
 const ADMIN_EMAILS = new Set(['mh.makrostore@gmail.com','sales@maxi.com']);
 const TABLET_EMAIL = 'maxitrucktablet@maxitruck.local';
@@ -133,7 +133,7 @@ updateNetworkBadge();
 
 
 function showApp(user){
-  if(currentUser?.uid!==user.uid){stopLiveProducts();stopClosingSync();products=[];cart=[];catalogReady=false;sales=[];salesReady=false;}
+  if(currentUser?.uid!==user.uid){stopLiveProducts();stopLiveCustomers();stopClosingSync();products=[];customers=[];cart=[];catalogReady=false;sales=[];salesReady=false;}
   currentUser=user;
   const userEmail=String(user.email||'').toLowerCase();
   currentRole = ADMIN_EMAILS.has(userEmail) ? 'admin' : (userEmail === TABLET_EMAIL ? 'sales' : null);
@@ -150,17 +150,24 @@ function showApp(user){
   document.getElementById('appMain').classList.remove('hidden');
   document.getElementById('userBadge').textContent = user.email + ' • ' + (currentRole==='admin'?'Beheerder':'Verkoop');
 
+  document.getElementById('truckCustomerSuggestions').classList.add('hidden');
+  renderCustomersDatalist();
   applyRoleUI();
   startLiveProducts();
+  startLiveCustomers();
   if(currentRole==='admin')startClosingSync();
   loadAll();
 }
 
 function hideApp(){
   stopLiveProducts();
+  stopLiveCustomers();
   stopClosingSync();
   sales=[];salesReady=false;
-  currentUser=null;currentRole=null;catalogReady=false;products=[];cart=[];
+  currentUser=null;currentRole=null;catalogReady=false;products=[];customers=[];cart=[];
+  document.getElementById('truckCustomerSuggestions').classList.add('hidden');
+  document.getElementById('saleCustomer').value='';
+  document.getElementById('customerList').replaceChildren();
   document.getElementById('authGate').classList.remove('hidden');
   document.getElementById('appHeader').classList.add('hidden');
   document.getElementById('appTabs').classList.add('hidden');
@@ -227,16 +234,45 @@ async function loadAll(){
   // Producten hebben hun eigen live listener, ook als een andere collectie
   // niet geladen kan worden. De catalogus mag daar niet op wachten.
   const user=currentUser;
-  const results=await Promise.allSettled([loadCustomers(),loadSales(),loadRestockHistory()]);
+  const results=await Promise.allSettled([loadSales(),loadRestockHistory()]);
   if(currentUser!==user)return;
   results.forEach(r=>{if(r.status==='rejected')console.warn('Gegevens laden mislukt:',r.reason);});
   rememberAutoSyncState();
   renderAll();
   await showPendingPriceChanges();
 }
-async function loadCustomers(){
-  const snap=await getDocs(collection(db,'customers'));
-  customers=snap.docs.map(d=>({id:d.id,...d.data()}));
+// Klanten hebben een eigen live verbinding. Een fout bij het laden van
+// verkopen mag klanten op de tablet niet blokkeren.
+let liveCustomersUnsubscribe=null;
+let liveCustomersGeneration=0;
+function stopLiveCustomers(){
+  liveCustomersGeneration++;
+  if(liveCustomersUnsubscribe)liveCustomersUnsubscribe();
+  liveCustomersUnsubscribe=null;
+}
+function startLiveCustomers(){
+  if(!currentUser||!currentRole||liveCustomersUnsubscribe)return;
+  const generation=++liveCustomersGeneration;
+  liveCustomersUnsubscribe=onSnapshot(collection(db,'customers'),{includeMetadataChanges:true},snap=>{
+    if(generation!==liveCustomersGeneration||!currentUser)return;
+    const next=snap.docs.map(d=>({...d.data(),id:d.id})).filter(c=>typeof c.name==='string'&&c.name.trim());
+    const sig=dataSignature(next,['id','name']);
+    if(sig===currentCustomerSignature())return;
+    customers=next;
+    autoSyncCustomerSig=sig;
+    renderCustomersDatalist();
+    if(currentRole==='admin')renderCustomers();
+  },error=>{
+    if(generation!==liveCustomersGeneration)return;
+    liveCustomersUnsubscribe=null;
+    console.warn('Klanten synchroniseren mislukt:',error);
+    showToast('Klanten niet bijgewerkt. Controleer internet en toegang.');
+  });
+}
+function rememberCustomer(id,name){
+  if(!customers.some(c=>c.id===id))customers.push({id,name});
+  autoSyncCustomerSig=currentCustomerSignature();
+  renderCustomersDatalist();
 }
 async function loadSales(){
   const user=currentUser;
@@ -397,26 +433,11 @@ async function autoSyncFromFirestore(){
 
   try{
     const user=currentUser;
-    const [customerSnap,salesSnap]=await Promise.all([
-      getDocs(collection(db,'customers')),
-      getDocs(collection(db,'sales'))
-    ]);
+    const salesSnap=await getDocs(collection(db,'sales'));
     if(currentUser!==user)return;
-    const newCustomers=customerSnap.docs.map(d=>({id:d.id,...d.data()}));
     const newSales=salesSnap.docs.map(d=>({id:d.id,...d.data()}));
-
-    const customerSig=dataSignature(newCustomers,['id','name']);
     const salesSig=dataSignature(newSales,['id','invoiceNumber','date','createdAt','customer','total']);
-
-    const customersChanged=customerSig!==autoSyncCustomerSig;
     const salesChanged=!salesReady||salesSig!==autoSyncSalesSig;
-
-    if(customersChanged){
-      customers=newCustomers;
-      autoSyncCustomerSig=customerSig;
-      renderCustomers();
-      renderCustomersDatalist();
-    }
 
     if(salesChanged){
       sales=newSales;
@@ -426,7 +447,7 @@ async function autoSyncFromFirestore(){
       renderClosing();
     }
 
-    if(customersChanged || salesChanged){
+    if(salesChanged){
       showToast('Wijzigingen automatisch bijgewerkt.');
     }
   }catch(e){
@@ -436,13 +457,12 @@ async function autoSyncFromFirestore(){
   }
 }
 
-// Producten synchroniseren live; de bestaande klant- en verkoophistorie
-// blijft periodiek verversen.
-setInterval(autoSyncFromFirestore,5000);
-window.addEventListener('focus',()=>{refreshLiveProductConnection();autoSyncFromFirestore();});
-window.addEventListener('online',()=>{refreshLiveProductConnection();autoSyncFromFirestore();});
+// Producten en klanten synchroniseren live. Verkoophistorie blijft periodiek verversen.
+setInterval(()=>{if(navigator.onLine)startLiveCustomers();autoSyncFromFirestore();},5000);
+window.addEventListener('focus',()=>{refreshLiveProductConnection();startLiveCustomers();autoSyncFromFirestore();});
+window.addEventListener('online',()=>{refreshLiveProductConnection();startLiveCustomers();autoSyncFromFirestore();});
 document.addEventListener('visibilitychange',()=>{
-  if(!document.hidden){refreshLiveProductConnection();autoSyncFromFirestore();}
+  if(!document.hidden){refreshLiveProductConnection();startLiveCustomers();autoSyncFromFirestore();}
 });
 
 function renderAll(){
@@ -647,11 +667,44 @@ document.getElementById('saveRestockBtn')?.addEventListener('click',async()=>{
   }
 });
 
-function renderCustomersDatalist(){
-  document.getElementById('customerList').innerHTML=customers
-    .slice().sort((a,b)=>a.name.localeCompare(b.name))
-    .map(c=>`<option value="${esc(c.name)}"></option>`).join('');
+function searchableCustomerNames(){
+  const names=new Map();
+  for(const c of customers){
+    const name=String(c.name||'').trim();
+    if(name&&!names.has(name.toLowerCase()))names.set(name.toLowerCase(),name);
+  }
+  return [...names.values()].sort((a,b)=>a.localeCompare(b,'nl',{sensitivity:'base'}));
 }
+function renderCustomersDatalist(){
+  document.getElementById('customerList').innerHTML=searchableCustomerNames()
+    .map(name=>`<option value="${esc(name)}"></option>`).join('');
+  if(document.activeElement===document.getElementById('saleCustomer'))renderSaleCustomerSuggestions();
+}
+function renderSaleCustomerSuggestions(){
+  const input=document.getElementById('saleCustomer');
+  const box=document.getElementById('truckCustomerSuggestions');
+  const q=input.value.trim().toLowerCase();
+  const names=searchableCustomerNames().filter(name=>name.toLowerCase().includes(q)).slice(0,20);
+  box.replaceChildren();
+  for(const name of names){
+    const button=document.createElement('button');
+    button.type='button';button.textContent=name;
+    button.onclick=()=>{input.value=name;box.classList.add('hidden');};
+    box.appendChild(button);
+  }
+  box.classList.toggle('hidden',!names.length);
+}
+(function(){
+  const lookup=document.getElementById('truckCustomerLookup');
+  const input=document.getElementById('saleCustomer');
+  const box=document.getElementById('truckCustomerSuggestions');
+  input.addEventListener('focus',renderSaleCustomerSuggestions);
+  input.addEventListener('input',renderSaleCustomerSuggestions);
+  input.addEventListener('keydown',e=>{if(e.key==='Escape')box.classList.add('hidden');});
+  lookup.addEventListener('focusout',()=>setTimeout(()=>{
+    if(!lookup.contains(document.activeElement))box.classList.add('hidden');
+  },0));
+})();
 
 document.getElementById('addCustomerBtn').onclick=async()=>{
   if(currentRole!=='admin'){showToast('Alleen beheerder kan klanten beheren.');return;}
@@ -659,7 +712,7 @@ document.getElementById('addCustomerBtn').onclick=async()=>{
   if(!name) return;
   if(customers.some(c=>c.name.toLowerCase()===name.toLowerCase())){showToast('Deze klant bestaat al.');return;}
   const ref=await addDoc(collection(db,'customers'),{name});
-  customers.push({id:ref.id,name}); autoSyncCustomerSig=currentCustomerSignature(); document.getElementById('newCustomer').value=''; renderCustomers(); renderCustomersDatalist();
+  rememberCustomer(ref.id,name); document.getElementById('newCustomer').value=''; renderCustomers(); renderCustomersDatalist();
 };
 
 function renderCustomers(){
@@ -1160,8 +1213,10 @@ document.getElementById('saleCategoryFilter')?.addEventListener('change',renderP
     btn.dataset.category=option.value;
     btn.textContent=option.value ? option.textContent : 'ALLE';
     btn.addEventListener('click',()=>{
+      document.getElementById('productSearch').value='';
       select.value=option.value;
       select.dispatchEvent(new Event('change',{bubbles:true}));
+      document.getElementById('truckCatalogHeading').scrollIntoView({behavior:'auto',block:'start'});
       sync();
     });
     group.appendChild(btn);
@@ -1169,6 +1224,16 @@ document.getElementById('saleCategoryFilter')?.addEventListener('change',renderP
   select.addEventListener('change',sync);
   sync();
 })();
+
+document.getElementById('truckSearchJump').onclick=()=>{
+  const input=document.getElementById('productSearch');
+  const select=document.getElementById('saleCategoryFilter');
+  select.value='';
+  select.dispatchEvent(new Event('change',{bubbles:true}));
+  input.scrollIntoView({behavior:'auto',block:'center'});
+  input.focus({preventScroll:true});
+  input.select();
+};
 
 function renderProductSearch(){
   const q=document.getElementById('productSearch').value.toLowerCase().trim();
@@ -1223,6 +1288,10 @@ function renderProductSearch(){
       if(!Number.isSafeInteger(qty)||qty<0){
         const saved=cart.find(l=>l.key===input.dataset.qtyProduct+'_'+input.dataset.qtyUnit);
         input.value=saved?String(saved.qty):'';
+      }else{
+        // Ook bij Android-toetsenborden die pas bij verlaten een change-event sturen.
+        setCartQuantity(input.dataset.qtyProduct,input.dataset.qtyUnit,qty);
+        if(qty===0)input.value='';
       }
     });
   });
@@ -1299,6 +1368,7 @@ function addToCart(id,unit='EACH',requestedQty=1){
   const line=cartLineForProduct(p,unit,newQty);
   if(!line){
     showToast(unit==='CRT'?'Vul bij Producten eerst de CRT-prijs en PCS per CRT in.':unit+'-prijs of aantal is niet ingesteld.');
+    document.querySelectorAll('#productResults .sale-unit-qty').forEach(input=>{if(input.dataset.qtyProduct===id&&input.dataset.qtyUnit===unit)input.value=existing?String(existing.qty):'';});
     return;
   }
   if(existing)cart[cart.indexOf(existing)]=line;
@@ -1373,6 +1443,7 @@ function renderCart(){
   });
   const countBadge=document.getElementById('cartCount');
   if(countBadge)countBadge.textContent=String(cart.reduce((n,l)=>n+(Number(l.qty)||0),0));
+  document.getElementById('truckCartAmount').textContent=money(subtotal+obTotal);
 }
 document.getElementById('clearCartBtn').onclick=()=>{cart=[];renderCart();};
 
@@ -1395,14 +1466,11 @@ async function saveCurrentSale({printAfter=false}={}){
     showToast('Producten zijn gewijzigd. Controleer de factuur en print opnieuw.');
     return null;
   }
-  const customer=document.getElementById('saleCustomer').value.trim()||'Contant';
+  const typedCustomer=document.getElementById('saleCustomer').value.trim()||'Contant';
+  const knownCustomer=customers.find(c=>String(c.name||'').trim().toLowerCase()===typedCustomer.toLowerCase());
+  const customer=knownCustomer?knownCustomer.name:typedCustomer;
   const draft=cart.map(l=>({...l}));
-
-  if(customer!=='Contant' && !customers.some(c=>c.name.toLowerCase()===customer.toLowerCase())){
-    const cref=doc(db,'customers',makeId('cust'));
-    await setDoc(cref,{name:customer});
-    customers.push({id:cref.id,name:customer}); renderCustomersDatalist();
-  }
+  const newCustomerRef=customer.toLowerCase()!=='contant'&&!knownCustomer?doc(db,'customers',makeId('cust')):null;
 
   const lines=draft.map(l=>{
     const c=calcLine(l);
@@ -1436,12 +1504,14 @@ async function saveCurrentSale({printAfter=false}={}){
 
   const batch=writeBatch(db);
   batch.set(doc(db,'sales',currentInvoiceId),sale);
+  if(newCustomerRef)batch.set(newCustomerRef,{name:customer});
   const stockDeltas=new Map();
   for(const l of lines)stockDeltas.set(l.productId,(stockDeltas.get(l.productId)||0)+Number(l.stockPcs||l.qty||0));
   for(const [id,pcs] of stockDeltas)batch.update(doc(db,'products',id),{stock:increment(-pcs)});
   // Bij gelijktijdig verwijderen weigert Firestore de hele batch, zodat geen
   // factuur zonder bijbehorende voorraadmutatie kan ontstaan.
   await batch.commit();
+  if(newCustomerRef)rememberCustomer(newCustomerRef.id,customer);
   const idx=sales.findIndex(s=>s.id===currentInvoiceId);
   if(idx>=0) sales[idx]={id:currentInvoiceId,...sale}; else sales.push({id:currentInvoiceId,...sale});
   if(!liveProductsUnsubscribe)applyProductList(products.map(p=>stockDeltas.has(p.id)?{...p,stock:Number(p.stock||0)-stockDeltas.get(p.id)}:p));
@@ -1449,9 +1519,11 @@ async function saveCurrentSale({printAfter=false}={}){
   const printable={...sale};
   cart=[]; currentInvoiceId=makeId('inv');
   document.getElementById('saleCustomer').value='';
+  document.getElementById('truckCustomerSuggestions').classList.add('hidden');
   autoSyncProductSig=currentProductSignature();
   autoSyncSalesSig=currentSalesSignature();
-  renderAll();
+  // De verkoop is al opgeslagen. Een weergavefout mag printen niet verhinderen.
+  try { renderAll(); } catch(err) { console.error('Weergave na opgeslagen verkoop:',err); renderCart(); }
   showToast(navigator.onLine?'Invoice opgeslagen.':'Invoice offline opgeslagen; synchroniseert later.');
   if(printAfter) printSavedInvoice(printable);
   return printable;
@@ -1475,8 +1547,27 @@ function printSavedInvoice(sale){
   <p style="text-align:right"><strong>OB:</strong> ${money(sale.obTotal)}</p>
   <h2 style="text-align:right">Totaal incl. OB: ${money(sale.total)}</h2>`;
   // Two physical copies from one saved sale; no duplicate sale or stock deduction.
-  printHtml(`<section class="invoice-copy">${invoiceHtml}<p><strong>KLANT</strong></p></section><section class="invoice-copy">${invoiceHtml}<p><strong>MAXI-TRUCK</strong></p></section>`);
+  // Print the two copies in the current tab, without a popup after the async save.
+  const panel=document.getElementById('truckReceiptPanel');
+  document.getElementById('truckReceiptContent').innerHTML=`<section class="invoice-copy">${invoiceHtml}<p><strong>KLANT</strong></p></section><section class="invoice-copy">${invoiceHtml}<p><strong>MAXI-TRUCK</strong></p></section>`;
+  panel.classList.add('receipt-open');
+  panel.setAttribute('aria-hidden','false');
+  document.body.classList.add('truck-receipt-print');
+  panel.scrollTop=0;
+  requestAnimationFrame(()=>requestAnimationFrame(()=>{
+    if(panel.classList.contains('receipt-open'))try{window.print();}catch(err){console.warn('Printdialoog niet geopend:',err);}
+  }));
 }
+document.getElementById('truckReceiptPrint').onclick=()=>window.print();
+document.getElementById('truckReceiptClose').onclick=()=>{
+  const panel=document.getElementById('truckReceiptPanel');
+  panel.classList.remove('receipt-open');
+  panel.setAttribute('aria-hidden','true');
+  document.body.classList.remove('truck-receipt-print');
+};
+document.getElementById('truckCartJump').onclick=()=>{
+  document.getElementById('invoiceCard').scrollIntoView({behavior:'auto',block:'start'});
+};
 
 let salePrintBusy=false;
 document.getElementById('printSaleBtn').onclick=async()=>{
@@ -1484,10 +1575,14 @@ document.getElementById('printSaleBtn').onclick=async()=>{
   salePrintBusy=true;
   const btn=document.getElementById('printSaleBtn');
   btn.disabled=true;
+  const originalLabel=btn.textContent;
+  btn.textContent='Verkoop opslaan…';
+  const saleView=document.getElementById('view-sale');
+  saleView.inert=true;
   try { await saveCurrentSale({printAfter:true}); }
   catch(err){console.error('Verkoop opslaan/printen mislukt:',err);showToast('Opslaan mislukt. Probeer opnieuw; controleer eerst verkoopgeschiedenis.');}
   finally {
-    salePrintBusy=false;btn.disabled=false;
+    salePrintBusy=false;btn.disabled=false;btn.textContent=originalLabel;saleView.inert=false;
     const adjusted=reconcileOpenCart();
     if(adjusted.changed){renderProductSearch();renderCart();}
   }
@@ -1498,7 +1593,8 @@ document.getElementById('historyDate').addEventListener('change',renderHistory);
 function renderHistory(){
   const date=document.getElementById('historyDate').value||today();
   const arr=sales.filter(s=>s.date===date).sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt)));
-  document.getElementById('salesHistory').innerHTML=arr.length?arr.map(s=>`<div class="sale-card"><div class="sale-head"><span>${esc(s.invoiceNumber||'')} • ${esc(s.customer)}</span><span>${money(s.total)}</span></div><div>${new Date(s.createdAt).toLocaleDateString('nl-NL')} ${new Date(s.createdAt).toLocaleTimeString('nl-NL',{hour:'2-digit',minute:'2-digit'})}</div><div class="sale-lines">${s.lines.map(l=>`${esc(l.code)} — ${esc(l.name)} (${esc(l.label||l.unit||'EACH')}) × ${l.qty} = ${money(l.subtotal ?? (l.price*l.qty))} excl. OB${l.freeQty?`<br>+ FREE × ${l.freeQty} = CG 0.00`:''}`).join('<br>')}<br><strong>OB:</strong> ${money(s.obTotal||0)} • <strong>Totaal incl. OB:</strong> ${money(s.total)}</div></div>`).join(''):'<div class="muted">Geen verkopen op deze datum.</div>';
+  document.getElementById('salesHistory').innerHTML=arr.length?arr.map((s,i)=>`<div class="sale-card"><div class="sale-head"><span>${esc(s.invoiceNumber||'')} • ${esc(s.customer)}</span><span>${money(s.total)}</span></div><div>${new Date(s.createdAt).toLocaleDateString('nl-NL')} ${new Date(s.createdAt).toLocaleTimeString('nl-NL',{hour:'2-digit',minute:'2-digit'})}</div><div class="sale-lines">${s.lines.map(l=>`${esc(l.code)} — ${esc(l.name)} (${esc(l.label||l.unit||'EACH')}) × ${l.qty} = ${money(l.subtotal ?? (l.price*l.qty))} excl. OB${l.freeQty?`<br>+ FREE × ${l.freeQty} = CG 0.00`:''}`).join('<br>')}<br><strong>OB:</strong> ${money(s.obTotal||0)} • <strong>Totaal incl. OB:</strong> ${money(s.total)}</div><button type="button" class="secondary" data-truck-reprint="${i}">Bon opnieuw printen</button></div>`).join(''):'<div class="muted">Geen verkopen op deze datum.</div>';
+  document.querySelectorAll('[data-truck-reprint]').forEach(b=>b.onclick=()=>printSavedInvoice(arr[Number(b.dataset.truckReprint)]));
 }
 
 function closingData(date){
