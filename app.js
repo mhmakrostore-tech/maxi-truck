@@ -5,8 +5,8 @@ window.addEventListener('unhandledrejection',e=>{
 import {
   auth, db, googleProvider,
   signInWithPopup, signInWithEmailAndPassword, onAuthStateChanged, signOut,
-  collection, doc, getDocs, setDoc, addDoc, deleteDoc, updateDoc, query, where, onSnapshot, writeBatch, increment
-} from './firebase-app.js?v=64-1';
+  collection, doc, getDocs, getDocsFromServer, runTransaction, setDoc, addDoc, deleteDoc, updateDoc, query, where, onSnapshot, writeBatch, increment
+} from './firebase-app.js?v=65-1';
 
 const ADMIN_EMAILS = new Set(['mh.makrostore@gmail.com','sales@maxi.com']);
 const TABLET_EMAIL = 'maxitrucktablet@maxitruck.local';
@@ -16,6 +16,7 @@ let currentRole = null;
 let products = [];
 let customers = [];
 let sales = [];
+let salesReady = false;
 let cart = [];
 let currentProductPhoto = '';
 let currentInvoiceId = makeId('inv');
@@ -132,7 +133,7 @@ updateNetworkBadge();
 
 
 function showApp(user){
-  if(currentUser?.uid!==user.uid){stopLiveProducts();products=[];cart=[];catalogReady=false;}
+  if(currentUser?.uid!==user.uid){stopLiveProducts();stopClosingSync();products=[];cart=[];catalogReady=false;sales=[];salesReady=false;}
   currentUser=user;
   const userEmail=String(user.email||'').toLowerCase();
   currentRole = ADMIN_EMAILS.has(userEmail) ? 'admin' : (userEmail === TABLET_EMAIL ? 'sales' : null);
@@ -151,11 +152,14 @@ function showApp(user){
 
   applyRoleUI();
   startLiveProducts();
+  if(currentRole==='admin')startClosingSync();
   loadAll();
 }
 
 function hideApp(){
   stopLiveProducts();
+  stopClosingSync();
+  sales=[];salesReady=false;
   currentUser=null;currentRole=null;catalogReady=false;products=[];cart=[];
   document.getElementById('authGate').classList.remove('hidden');
   document.getElementById('appHeader').classList.add('hidden');
@@ -183,6 +187,8 @@ function openView(view){
   const el=document.getElementById('view-'+view);
   if(el) el.classList.add('active');
   if(view==='products') renderNegativeStockAlert();
+  if(view==='closing'&&currentRole==='admin')renderClosing();
+  if(view==='credit'&&currentRole==='admin')renderCredit();
 }
 
 document.querySelectorAll('.tabs button').forEach(btn=>{
@@ -233,8 +239,11 @@ async function loadCustomers(){
   customers=snap.docs.map(d=>({id:d.id,...d.data()}));
 }
 async function loadSales(){
+  const user=currentUser;
   const snap=await getDocs(collection(db,'sales'));
+  if(user!==currentUser)return;
   sales=snap.docs.map(d=>({id:d.id,...d.data()}));
+  salesReady=true;
 }
 
 async function loadRestockHistory(){
@@ -400,7 +409,7 @@ async function autoSyncFromFirestore(){
     const salesSig=dataSignature(newSales,['id','invoiceNumber','date','createdAt','customer','total']);
 
     const customersChanged=customerSig!==autoSyncCustomerSig;
-    const salesChanged=salesSig!==autoSyncSalesSig;
+    const salesChanged=!salesReady||salesSig!==autoSyncSalesSig;
 
     if(customersChanged){
       customers=newCustomers;
@@ -411,6 +420,7 @@ async function autoSyncFromFirestore(){
 
     if(salesChanged){
       sales=newSales;
+      salesReady=true;
       autoSyncSalesSig=salesSig;
       renderHistory();
       renderClosing();
@@ -1491,10 +1501,6 @@ function renderHistory(){
   document.getElementById('salesHistory').innerHTML=arr.length?arr.map(s=>`<div class="sale-card"><div class="sale-head"><span>${esc(s.invoiceNumber||'')} • ${esc(s.customer)}</span><span>${money(s.total)}</span></div><div>${new Date(s.createdAt).toLocaleDateString('nl-NL')} ${new Date(s.createdAt).toLocaleTimeString('nl-NL',{hour:'2-digit',minute:'2-digit'})}</div><div class="sale-lines">${s.lines.map(l=>`${esc(l.code)} — ${esc(l.name)} (${esc(l.label||l.unit||'EACH')}) × ${l.qty} = ${money(l.subtotal ?? (l.price*l.qty))} excl. OB${l.freeQty?`<br>+ FREE × ${l.freeQty} = CG 0.00`:''}`).join('<br>')}<br><strong>OB:</strong> ${money(s.obTotal||0)} • <strong>Totaal incl. OB:</strong> ${money(s.total)}</div></div>`).join(''):'<div class="muted">Geen verkopen op deze datum.</div>';
 }
 
-document.getElementById('closingDate').value=today();
-document.getElementById('closingDate').addEventListener('change',renderClosing);
-document.getElementById('countedCash').addEventListener('input',updateDifference);
-
 function closingData(date){
   const daySales=sales.filter(s=>s.date===date), grouped={};
   daySales.forEach(s=>s.lines.forEach(l=>{
@@ -1517,35 +1523,542 @@ function closingData(date){
     commission:daySales.reduce((s,x)=>s+(x.commissionTotal||0),0)
   };
 }
+// Dagafsluiting en openstaande credit gebruiken de bestaande collectie 'closings'.
+// Elke regel is gekoppeld aan het unieke Firestore-verkoopdocument, niet aan het
+// bonnummer of de klantnaam. Bedragen worden intern in gehele centen berekend.
+let closingRecords=new Map();
+let closingDrafts=new Map();
+let closingUnsubscribe=null;
+let closingSyncEpoch=0;
+let closingReady=false;
+let closingSyncError='';
+let closingSaveBusy=false;
+let creditPaymentBusy=false;
+let creditSelected=null;
+
+const ledgerEl=id=>document.getElementById(id);
+const ledgerCents=n=>Math.round(Number((Number(n)||0).toFixed(2))*100);
+const ledgerMoney=n=>money(n/100);
+const ledgerAmount=n=>(n/100).toFixed(2);
+const ledgerDate=()=>ledgerEl('closingDate').value||today();
+const ledgerRev=record=>Number(record?.ledgerRevision||0);
+const ledgerRows=record=>Array.isArray(record?.ledgerRows)?record.ledgerRows:[];
+const ledgerPayments=record=>Array.isArray(record?.ledgerPayments)?record.ledgerPayments:[];
+const ledgerSaleDate=(date)=>sales.filter(s=>s.date===date).sort((a,b)=>
+  String(a.customer||'Contant').localeCompare(String(b.customer||'Contant'),'nl',{sensitivity:'base'})||
+  String(a.createdAt||'').localeCompare(String(b.createdAt||''))||String(a.id).localeCompare(String(b.id)));
+const saleKey=s=>String(s.customer||'Contant').trim().toLocaleLowerCase('nl');
+const ledgerSaleName=s=>String(s.customer||'Contant');
+const isAnonymousSale=s=>!String(s.customer||'').trim()||saleKey(s)==='contant';
+const ledgerDaySignature=(list,date)=>JSON.stringify(list.filter(s=>s.date===date)
+  .map(s=>[s.id,s.customer,s.invoiceNumber,ledgerCents(s.total)]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))));
+
+function ledgerParse(raw){
+  const t=String(raw??'').trim().replace(',','.');
+  if(t==='')return {cents:0,valid:true,entered:false};
+  if(!/^-?(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(t))return {cents:0,valid:false,entered:true};
+  const cents=Math.round(Number(t)*100);
+  return {cents,valid:Number.isSafeInteger(cents),entered:true};
+}
+
+function startClosingSync(){
+  if(currentRole!=='admin')return;
+  if(closingUnsubscribe)closingUnsubscribe();
+  const epoch=++closingSyncEpoch;
+  closingReady=false;closingSyncError='';
+  closingUnsubscribe=onSnapshot(collection(db,'closings'),{includeMetadataChanges:true},snap=>{
+    if(epoch!==closingSyncEpoch||currentRole!=='admin')return;
+    closingRecords=new Map(snap.docs.map(d=>[d.id,d.data()]));
+    closingReady=!snap.metadata.fromCache;
+    closingSyncError='';
+    renderClosing();renderCredit();
+  },err=>{
+    if(epoch!==closingSyncEpoch||currentRole!=='admin')return;
+    closingReady=false;
+    closingSyncError='Dagafsluitingen en credit konden niet worden geladen. '+(err.code||err.message||'');
+    renderClosing();renderCredit();
+    console.error('Dagafsluiting synchronisatie:',err);
+  });
+}
+function stopClosingSync(){
+  ++closingSyncEpoch;
+  if(closingUnsubscribe)closingUnsubscribe();
+  closingUnsubscribe=null;closingRecords=new Map();closingDrafts=new Map();closingReady=false;closingSyncError='';
+  closingSaveBusy=false;creditPaymentBusy=false;creditSelected=null;
+  ledgerEl('creditPaymentCard')?.classList.add('hidden');
+  if(ledgerEl('creditPaymentAmount'))ledgerEl('creditPaymentAmount').value='';
+}
+function canWriteLedger(){
+  return currentRole==='admin'&&closingReady&&navigator.onLine;
+}
+function showLedgerStatus(id,msg){
+  const el=ledgerEl(id);
+  el.textContent=msg;
+  el.classList.toggle('hidden',!msg);
+}
+function ledgerSyncMessage(){
+  return closingSyncError||(!navigator.onLine?'Offline: opgeslagen gegevens kunnen verouderd zijn. Betalingen en dagafsluitingen kunnen alleen online worden opgeslagen.':!closingReady?'Dagafsluitingen en credit worden geladen…':'');
+}
+function paidFor(record,saleId){
+  return ledgerPayments(record).filter(p=>p.saleId===saleId)
+    .reduce((n,p)=>n+Number(p.amountCents||0),0);
+}
+function blankLedgerRow(s,stored){
+  const totalCents=ledgerCents(s.total);
+  const sameTotal=stored&&stored.totalCents===totalCents;
+  return {
+    cash:stored&&(stored.cashEntered||stored.cashCents!==0)?ledgerAmount(stored.cashCents):'',
+    online:stored&&(stored.onlineEntered||stored.onlineCents!==0)?ledgerAmount(stored.onlineCents):'',
+    credit:stored&&(stored.creditEntered||stored.creditCents!==0)?ledgerAmount(stored.creditCents):'',
+    checked:!!(sameTotal&&stored.checked),totalCents
+  };
+}
+function getClosingDraft(date){
+  const saved=closingRecords.get(date);
+  let draft=closingDrafts.get(date);
+  if(!draft||(!draft.dirty&&draft.baseRev!==ledgerRev(saved))){
+    draft={baseRev:ledgerRev(saved),dirty:false,rows:new Map(),groupInputs:new Map(),baseRecord:saved};
+    closingDrafts.set(date,draft);
+  }
+  const stored=new Map(ledgerRows(draft.baseRecord).map(r=>[r.saleId,r]));
+  for(const s of ledgerSaleDate(date)){
+    let row=draft.rows.get(s.id);
+    if(!row)draft.rows.set(s.id,blankLedgerRow(s,stored.get(s.id)));
+    else if(row.totalCents!==ledgerCents(s.total)){
+      row.totalCents=ledgerCents(s.total);
+      row.checked=false;
+    }
+  }
+  return draft;
+}
+function rowState(s,row){
+  const cash=ledgerParse(row.cash),online=ledgerParse(row.online),credit=ledgerParse(row.credit);
+  const total=ledgerCents(s.total),entered=cash.entered||online.entered||credit.entered;
+  let error='';
+  if(!cash.valid||!online.valid||!credit.valid)error='Gebruik een bedrag met maximaal 2 decimalen.';
+  else if(total>=0&&(cash.cents<0||online.cents<0))error='Gebruik geen negatieve bedragen.';
+  else if(total<0&&(cash.cents>0||online.cents>0))error='Gebruik negatieve bedragen voor deze negatieve bon.';
+  else if(credit.cents<0||credit.cents>Math.max(0,total))error='CREDIT moet tussen 0 en het bonbedrag liggen.';
+  else if(credit.cents>0&&isAnonymousSale(s))error='CREDIT vereist een klantnaam; Contant is geen creditklant.';
+  const diff=cash.cents+online.cents+credit.cents-total;
+  if(!Number.isSafeInteger(diff))error='Bedrag is te groot.';
+  const match=!error&&entered&&diff===0;
+  return {cash,online,credit,total,entered,diff,match,error,checked:match&&row.checked};
+}
+function dayLedger(date){
+  const draft=getClosingDraft(date);
+  const list=ledgerSaleDate(date).map(s=>({sale:s,row:draft.rows.get(s.id),state:rowState(s,draft.rows.get(s.id))}));
+  const totals={sales:0,cash:0,online:0,credit:0,diff:0,checked:0,invalid:0,entered:0,oldCash:0,oldOnline:0};
+  for(const {state:t} of list){
+    totals.sales+=t.total; totals.cash+=t.cash.cents; totals.online+=t.online.cents;totals.credit+=t.credit.cents;
+    totals.diff+=t.diff;totals.checked+=Number(!!t.checked);totals.invalid+=Number(!!t.error);totals.entered+=Number(t.entered);
+  }
+  const payments=dailyCreditPayments(date);
+  for(const p of payments){
+    if(p.method==='CASH')totals.oldCash+=p.amountCents;
+    else if(p.method==='ONLINE')totals.oldOnline+=p.amountCents;
+  }
+  return {date,draft,list,totals,payments};
+}
+function dailyCreditPayments(date){
+  const list=[];
+  for(const [sourceDate,record] of closingRecords){
+    const rows=new Map(ledgerRows(record).map(r=>[r.saleId,r]));
+    for(const payment of ledgerPayments(record)){
+      if(payment.paymentDate!==date)continue;
+      const r=rows.get(payment.saleId);
+      list.push({...payment,sourceDate,customer:r?.customer||'Onbekend',invoiceNumber:r?.invoiceNumber||payment.saleId});
+    }
+  }
+  return list.sort((a,b)=>String(a.customer).localeCompare(String(b.customer),'nl')||String(a.createdAt).localeCompare(String(b.createdAt)));
+}
+function ledgerInput(s,field,value,disabled){
+  return '<input type="text" inputmode="decimal" autocomplete="off" data-ledger-sale="'+esc(s.id)+'" data-ledger-field="'+field+'" aria-label="'+field.toUpperCase()+' voor bon '+esc(s.invoiceNumber||s.id)+'" value="'+esc(value)+'" placeholder="0.00" '+(disabled?'disabled':'')+'>';
+}
+function updateLedgerRow(tr,s,row){
+  const t=rowState(s,row),check=tr.querySelector('[data-ledger-check]');
+  tr.classList.toggle('ledger-ok',t.checked&&t.credit.cents===0);
+  tr.classList.toggle('ledger-credit',t.checked&&t.credit.cents>0);
+  tr.classList.toggle('ledger-error',!!t.error||(t.entered&&t.diff!==0));
+  const diff=tr.querySelector('[data-ledger-diff]');
+  diff.textContent=t.error?t.error:ledgerMoney(t.diff);
+  diff.className=t.error?'ledger-red':(t.diff===0?'ledger-amount ledger-green':'ledger-amount ledger-red');
+  check.checked=!!t.checked;
+  check.disabled=!t.match||!canWriteLedger()||closingSaveBusy;
+}
+function ledgerGroupData(items){
+  const result={cash:'',online:'',credit:''};
+  for(const field of Object.keys(result)){
+    const parsed=items.map(i=>ledgerParse(i.row[field]));
+    if(parsed.some(p=>p.entered))result[field]=ledgerAmount(parsed.reduce((n,p)=>n+p.cents,0));
+  }
+  return result;
+}
+function groupRawState(group,total){
+  const cash=ledgerParse(group.cash),online=ledgerParse(group.online),credit=ledgerParse(group.credit);
+  const valid=[cash,online,credit].every(p=>p.valid&&p.cents>=0)&&credit.cents<=total;
+  return {cash,online,credit,valid,diff:cash.cents+online.cents+credit.cents-total};
+}
+function distributeGroup(items,amounts){
+  const allocated=items.map(i=>({item:i,cash:0,online:0,credit:0,left:i.state.total}));
+  // Credit aan de laatste bonnen koppelen, geld aan de oudste beschikbare
+  // bonnen. Zo hoeft een gecombineerd ontvangen klantbedrag niet handmatig
+  // over meerdere bonnen te worden verdeeld.
+  let remaining=amounts.credit.cents;
+  for(const row of [...allocated].reverse()){
+    row.credit=Math.min(remaining,row.left);row.left-=row.credit;remaining-=row.credit;
+  }
+  for(const method of ['cash','online']){
+    remaining=amounts[method].cents;
+    for(const row of allocated){row[method]=Math.min(remaining,row.left);row.left-=row[method];remaining-=row[method];}
+    allocated[allocated.length-1][method]+=remaining;
+  }
+  for(const a of allocated){
+    for(const field of ['cash','online','credit'])a.item.row[field]=a[field]!==0||amounts[field].entered?ledgerAmount(a[field]):'';
+    a.item.row.checked=false;
+  }
+}
 function renderClosing(){
   if(currentRole!=='admin')return;
-  const date=document.getElementById('closingDate').value||today(), d=closingData(date);
-  document.getElementById('closingSummary').innerHTML=d.products.length?`<div class="summary-box">${d.products.map(p=>`<div class="closing-row"><div><strong>${esc(p.code)}</strong> — ${esc(p.name)} <span class="unit-badge">${esc(p.unit||'EACH')}</span></div><div>${p.qty} ${p.unit==='CRT'?'CRT':'EACH'}${p.unit==='CRT'?` (${p.stockPcs} PCS${p.freeQty?`, incl. ${p.freeQty} FREE`:''})`:''}</div><div>${money(p.total)}</div></div>`).join('')}<div class="summary-line"><strong>Subtotaal excl. OB</strong><strong>${money(d.subtotal)}</strong></div><div class="summary-line"><strong>OB</strong><strong>${money(d.obTotal)}</strong></div><div class="summary-line"><strong>Totaal incl. OB</strong><strong>${money(d.total)}</strong></div><div class="summary-line"><strong>Totale commissie</strong><strong>${money(d.commission)}</strong></div></div>`:'<div class="muted">Nog geen verkopen voor deze dag.</div>';
-  document.getElementById('closingSalesTotal').value=money(d.total);
-  document.getElementById('closingCommission').value=money(d.commission);
-  updateDifference();
+  const date=ledgerDate(),d=closingData(date),view=dayLedger(date),saved=closingRecords.get(date);
+  const active=document.activeElement;
+  const focus=active?.matches?.('[data-ledger-field]')?{id:active.dataset.ledgerSale,field:active.dataset.ledgerField,start:active.selectionStart,end:active.selectionEnd}:null;
+  const disabled=!canWriteLedger()||!salesReady||closingSaveBusy;
+  const body=ledgerEl('closingLedgerBody');
+  const groups=new Map();
+  for(const item of view.list){
+    const key=saleKey(item.sale);
+    if(!groups.has(key))groups.set(key,[]);
+    groups.get(key).push(item);
+  }
+  let table='';
+  for(const items of groups.values()){
+    const first=items[0].sale,total=items.reduce((n,i)=>n+i.state.total,0);
+    if(items.length>1){
+      const key=saleKey(first),raw=view.draft.groupInputs.get(key)||ledgerGroupData(items);
+      const locked=items.some(({sale:s,state:t})=>paidFor(saved,s.id)>0||t.total<0);
+      if(locked)table+='<tr class="ledger-group"><td colspan="7">'+esc(ledgerSaleName(first))+' — '+items.length+' bonnen • '+ledgerMoney(total)+' (controle per bon)</td></tr>';
+      else{
+        const inputs=['cash','online','credit'].map(field=>'<td><input type="text" inputmode="decimal" aria-label="'+field.toUpperCase()+' totaal '+esc(ledgerSaleName(first))+'" data-group-key="'+esc(key)+'" data-group-field="'+field+'" placeholder="0.00" value="'+esc(raw[field])+'" '+(disabled?'disabled':'')+'></td>').join('');
+        const pending=view.draft.groupInputs.has(key),g=groupRawState(raw,total),allChecked=items.every(i=>i.state.checked);
+        table+='<tr class="ledger-group" data-ledger-group="'+esc(key)+'"><td>'+esc(ledgerSaleName(first))+'<div class="ledger-note">'+items.length+' bonnen — totaal invoeren</div></td><td>'+ledgerMoney(total)+'</td>'+inputs+
+          '<td data-group-diff>'+esc(g.valid?ledgerMoney(g.diff):'Controleer invoer')+'</td><td><button type="button" class="secondary" data-group-apply="'+esc(key)+'" '+(disabled||!pending||!g.valid?'disabled':'')+'>Verdelen</button><br><label><input type="checkbox" data-group-check="'+esc(key)+'" '+(allChecked?'checked ':'')+(disabled||pending||!items.every(i=>i.state.match)?'disabled':'')+'> OK</label></td></tr>';
+      }
+    }
+    for(const {sale:s,row,state:t} of items){
+      const locked=paidFor(saved,s.id)>0;
+      const name=items.length===1?'<strong>'+esc(ledgerSaleName(s))+'</strong><br>':'';
+      const cls=t.checked?(t.credit.cents>0?'ledger-credit':'ledger-ok'):(t.error||(t.entered&&t.diff!==0)?'ledger-error':'');
+      table+='<tr data-ledger-row="'+esc(s.id)+'" class="'+cls+'"><td>'+name+esc(s.invoiceNumber||s.id)+(locked?'<div class="ledger-note">Afbetaling geboekt; bedragen vastgezet.</div>':'')+'</td><td class="ledger-amount">'+ledgerMoney(t.total)+'</td>'+
+        '<td>'+ledgerInput(s,'cash',row.cash,disabled||locked)+'</td><td>'+ledgerInput(s,'online',row.online,disabled||locked)+'</td><td>'+ledgerInput(s,'credit',row.credit,disabled||locked)+'</td>'+
+        '<td data-ledger-diff class="'+(t.error||t.diff!==0?'ledger-red':'ledger-green')+'">'+esc(t.error||ledgerMoney(t.diff))+'</td><td><input type="checkbox" data-ledger-check="'+esc(s.id)+'" aria-label="Bon '+esc(s.invoiceNumber||s.id)+' gecontroleerd" '+(t.checked?'checked ':'')+(disabled||!t.match?'disabled':'')+'></td></tr>';
+    }
+  }
+  body.innerHTML=table||'<tr><td colspan="7" class="muted">'+(salesReady?'Geen verkopen op deze datum.':'Verkopen worden geladen…')+'</td></tr>';
+  if(focus){
+    const input=[...body.querySelectorAll('[data-ledger-field]')].find(i=>i.dataset.ledgerSale===focus.id&&i.dataset.ledgerField===focus.field);
+    if(input&&!input.disabled){input.focus({preventScroll:true});try{input.setSelectionRange(focus.start,focus.end);}catch(e){}}
+  }
+  ledgerEl('closingSummary').innerHTML=d.products.length?`<div class="summary-box">${d.products.map(p=>`<div class="closing-row"><div><strong>${esc(p.code)}</strong> — ${esc(p.name)} <span class="unit-badge">${esc(p.unit||'EACH')}</span></div><div>${p.qty} ${p.unit==='CRT'?'CRT':'EACH'}${p.unit==='CRT'?` (${p.stockPcs} PCS${p.freeQty?`, incl. ${p.freeQty} FREE`:''})`:''}</div><div>${money(p.total)}</div></div>`).join('')}<div class="summary-line"><strong>Subtotaal excl. OB</strong><strong>${money(d.subtotal)}</strong></div><div class="summary-line"><strong>OB</strong><strong>${money(d.obTotal)}</strong></div><div class="summary-line"><strong>Totaal incl. OB</strong><strong>${money(d.total)}</strong></div><div class="summary-line"><strong>Totale commissie</strong><strong>${money(d.commission)}</strong></div></div>`:'<div class="muted">Nog geen verkopen voor deze dag.</div>';
+  ledgerEl('creditDailyPayments').innerHTML=view.payments.length?'<table class="ledger-table"><thead><tr><th>Klant / bon</th><th>Verkoopdatum</th><th>Betaalwijze</th><th>Ontvangen</th></tr></thead><tbody>'+view.payments.map(p=>'<tr><td>'+esc(p.customer)+'<br>'+esc(p.invoiceNumber)+'</td><td>'+esc(p.sourceDate)+'</td><td>'+esc(p.method)+'</td><td class="ledger-amount">'+ledgerMoney(p.amountCents)+'</td></tr>').join('')+'</tbody></table>':'<div class="muted">Geen afbetalingen op deze datum.</div>';
+  let status=ledgerSyncMessage();
+  if(!salesReady&&!status)status='Verkopen worden geladen. Controle is nog niet beschikbaar.';
+  showLedgerStatus('closingLoadStatus',status);
+  const legacy=saved&&!Array.isArray(saved.ledgerRows);
+  showLedgerStatus('closingLegacyInfo',legacy?'Deze dag werd eerder afgesloten zonder controle per klant. Eerder geteld: '+money(saved.countedCash)+'. Er worden geen oude creditbedragen aangenomen; vul deze dag alleen opnieuw in als je de bonnen wilt uitsplitsen.':'');
+  ledgerEl('closingCommission').value=money(d.commission);
+  updateLedgerTotals(view);
 }
-function updateDifference(){
-  const date=document.getElementById('closingDate').value||today(), d=closingData(date);
-  const val=Number(document.getElementById('countedCash').value||0);
-  const diff=val-d.total;
-  document.getElementById('cashDifference').value=money(diff);
-}
-document.getElementById('saveClosingBtn').onclick=async()=>{
-  if(currentRole!=='admin'){showToast('Alleen beheerder kan de dag afsluiten.');return;}
-  const date=document.getElementById('closingDate').value||today(), d=closingData(date);
-  const counted=Number(document.getElementById('countedCash').value);
-  if(!Number.isFinite(counted)){showToast('Vul geteld geld in.');return;}
-  await setDoc(doc(db,'closings',date),{
-    date,salesTotal:d.total,countedCash:counted,difference:counted-d.total,commission:d.commission,savedAt:new Date().toISOString()
+function closingSalesNeedSave(view){
+  const record=closingRecords.get(view.date);
+  if(!Array.isArray(record?.ledgerRows))return false;
+  const stored=ledgerRows(record);
+  return stored.length!==view.list.length||view.list.some(({sale:s,state:t})=>{
+    const r=stored.find(row=>row.saleId===s.id);
+    return !r||r.totalCents!==t.total||r.customer!==ledgerSaleName(s)||r.invoiceNumber!==String(s.invoiceNumber||s.id);
   });
-  showToast('Dagafsluiting opgeslagen.');
+}
+function updateLedgerTotals(view=dayLedger(ledgerDate())){
+  const {totals:t,draft,list,date}=view;
+  ledgerEl('closingSalesTotal').value=ledgerMoney(t.sales);
+  ledgerEl('countedCash').value=ledgerMoney(t.cash+t.oldCash);
+  ledgerEl('closingOnlineTotal').value=ledgerMoney(t.online+t.oldOnline);
+  ledgerEl('closingCreditTotal').value=ledgerMoney(t.credit);
+  ledgerEl('closingReceivedTotal').value=ledgerMoney(t.cash+t.online+t.oldCash+t.oldOnline);
+  const diff=ledgerEl('cashDifference');
+  diff.value=ledgerMoney(t.diff);
+  diff.classList.toggle('ledger-red',t.diff!==0);
+  diff.classList.toggle('ledger-green',t.diff===0);
+  ledgerEl('closingPaymentBreakdown').textContent='Verkoopbonnen: CASH '+ledgerMoney(t.cash)+' • ONLINE '+ledgerMoney(t.online)+' | Afbetalingen: CASH '+ledgerMoney(t.oldCash)+' • ONLINE '+ledgerMoney(t.oldOnline);
+  const conflict=draft.baseRev!==ledgerRev(closingRecords.get(date));
+  ledgerEl('closingConflict').classList.toggle('hidden',!conflict);
+  ledgerEl('saveClosingBtn').disabled=!salesReady||!canWriteLedger()||closingSaveBusy||conflict||!!t.invalid||draft.groupInputs.size>0;
+  ledgerEl('printClosingBtn').disabled=!salesReady||!closingReady||!!t.invalid||conflict||draft.groupInputs.size>0;
+  ledgerEl('closingCheckStatus').textContent=t.checked+' van '+list.length+' bonnen gecontroleerd'+(t.invalid?' • '+t.invalid+' ongeldige invoerregel(s)':'')+(draft.groupInputs.size?' • Klik Verdelen bij het klanttotaal':'')+(draft.dirty?' • Niet opgeslagen':closingSalesNeedSave(view)?' • Nieuwe of gewijzigde bonnen — opnieuw opslaan':'');
+  const saved=closingRecords.get(date);
+  showLedgerStatus('closingSavedMsg',!draft.dirty&&!closingSalesNeedSave(view)&&saved?.ledgerSavedAt?'Opgeslagen • '+new Date(saved.ledgerSavedAt).toLocaleString('nl-NL'):'');
+}
+ledgerEl('closingDate').value=today();
+ledgerEl('closingDate').addEventListener('change',renderClosing);
+ledgerEl('closingLedgerBody').addEventListener('input',event=>{
+  const el=event.target;
+  if(!canWriteLedger()||closingSaveBusy)return;
+  if(el.matches('[data-group-field]')){
+    const view=dayLedger(ledgerDate()),key=el.dataset.groupKey,items=view.list.filter(i=>saleKey(i.sale)===key);
+    const row=el.closest('tr'),raw=ledgerGroupData(items);
+    for(const input of row.querySelectorAll('[data-group-field]'))raw[input.dataset.groupField]=input.value;
+    view.draft.groupInputs.set(key,raw);view.draft.dirty=true;
+    const g=groupRawState(raw,items.reduce((n,i)=>n+i.state.total,0));
+    row.querySelector('[data-group-diff]').textContent=g.valid?ledgerMoney(g.diff):'Controleer invoer';
+    row.querySelector('[data-group-apply]').disabled=!g.valid;
+    const check=row.querySelector('[data-group-check]');check.checked=false;check.disabled=true;
+    updateLedgerTotals(view);return;
+  }
+  if(!el.matches('[data-ledger-field]'))return;
+  const date=ledgerDate(),draft=getClosingDraft(date);
+  const s=sales.find(x=>x.id===el.dataset.ledgerSale&&x.date===date);
+  if(!s||paidFor(closingRecords.get(date),s.id)>0)return;
+  const row=draft.rows.get(s.id);
+  if(row[el.dataset.ledgerField]!==el.value){row[el.dataset.ledgerField]=el.value;row.checked=false;draft.dirty=true;}
+  updateLedgerRow(el.closest('tr'),s,row);
+  refreshLedgerGroup(saleKey(s));updateLedgerTotals();
+});
+function refreshLedgerGroup(key){
+  const view=dayLedger(ledgerDate());
+  if(view.draft.groupInputs.has(key))return;
+  const tr=[...ledgerEl('closingLedgerBody').querySelectorAll('[data-ledger-group]')].find(r=>r.dataset.ledgerGroup===key);
+  if(!tr)return;
+  const items=view.list.filter(i=>saleKey(i.sale)===key),raw=ledgerGroupData(items);
+  for(const input of tr.querySelectorAll('[data-group-field]'))input.value=raw[input.dataset.groupField];
+  const g=groupRawState(raw,items.reduce((n,i)=>n+i.state.total,0));
+  tr.querySelector('[data-group-diff]').textContent=g.valid?ledgerMoney(g.diff):'Controleer invoer';
+  const check=tr.querySelector('[data-group-check]');check.disabled=!items.every(i=>i.state.match);check.checked=items.every(i=>i.state.checked);
+}
+ledgerEl('closingLedgerBody').addEventListener('click',event=>{
+  const button=event.target.closest('[data-group-apply]');
+  if(!button||button.disabled||!canWriteLedger()||closingSaveBusy)return;
+  const view=dayLedger(ledgerDate()),key=button.dataset.groupApply,raw=view.draft.groupInputs.get(key);
+  const items=view.list.filter(i=>saleKey(i.sale)===key);
+  if(!raw||items.length<2||items.some(i=>i.state.total<0||paidFor(closingRecords.get(view.date),i.sale.id)>0))return;
+  const g=groupRawState(raw,items.reduce((n,i)=>n+i.state.total,0));
+  if(!g.valid)return;
+  if(g.credit.cents&&items.some(i=>isAnonymousSale(i.sale))){alert('CREDIT vereist een klantnaam.');return;}
+  distributeGroup(items,g);
+  view.draft.groupInputs.delete(key);view.draft.dirty=true;renderClosing();
+});
+ledgerEl('closingLedgerBody').addEventListener('change' ,event=>{
+  const el=event.target;
+  if(!canWriteLedger()||closingSaveBusy)return;
+  if(el.matches('[data-group-check]')){
+    const view=dayLedger(ledgerDate()),key=el.dataset.groupCheck,items=view.list.filter(i=>saleKey(i.sale)===key);
+    if(view.draft.groupInputs.has(key)||!items.every(i=>i.state.match))return;
+    for(const i of items)i.row.checked=el.checked;
+    view.draft.dirty=true;renderClosing();return;
+  }
+  if(!el.matches('[data-ledger-check]'))return;
+  const date=ledgerDate(),draft=getClosingDraft(date);
+  const s=sales.find(x=>x.id===el.dataset.ledgerCheck&&x.date===date);
+  if(!s)return;
+  const row=draft.rows.get(s.id);
+  row.checked=el.checked&&rowState(s,row).match;draft.dirty=true;
+  updateLedgerRow(el.closest('tr'),s,row);refreshLedgerGroup(saleKey(s));updateLedgerTotals();
+});
+ledgerEl('reloadClosingBtn').onclick=()=>{
+  const date=ledgerDate();
+  if(closingDrafts.get(date)?.dirty&&!confirm('Niet-opgeslagen wijzigingen op deze dag weggooien en de gegevens van de andere beheerder laden?'))return;
+  closingDrafts.delete(date);renderClosing();
+  if(closingSyncError&&navigator.onLine)startClosingSync();
 };
-document.getElementById('printClosingBtn').onclick=()=>{
+window.addEventListener('online',()=>{if(currentRole==='admin'){if(closingSyncError)startClosingSync();renderClosing();renderCredit();}});
+window.addEventListener('offline',()=>{if(currentRole==='admin'){renderClosing();renderCredit();}});
+window.addEventListener('beforeunload',event=>{
+  if(currentRole==='admin'&&[...closingDrafts.values()].some(d=>d.dirty)){event.preventDefault();event.returnValue='';}
+});
+
+function storeLedgerRow(item){
+  const {sale:s,state:t}=item;
+  return {saleId:s.id,invoiceNumber:String(s.invoiceNumber||s.id),customer:ledgerSaleName(s),totalCents:t.total,
+    cashCents:t.cash.cents,onlineCents:t.online.cents,creditCents:t.credit.cents,
+    cashEntered:t.cash.entered,onlineEntered:t.online.entered,creditEntered:t.credit.entered,
+    checked:!!t.checked};
+}
+ledgerEl('saveClosingBtn').onclick=async()=>{
+  if(!canWriteLedger()||!salesReady||closingSaveBusy)return;
+  const date=ledgerDate(),view=dayLedger(date),d=closingData(date),{draft,totals:t,list}=view;
+  if(t.invalid||draft.groupInputs.size||draft.baseRev!==ledgerRev(closingRecords.get(date)))return;
+  if(list.some(i=>!i.state.checked)&&!confirm('Niet alle bonnen zijn gecontroleerd. Toch opslaan met de getoonde bedragen en eventuele verschillen?'))return;
+  const newRows=list.map(storeLedgerRow),oldRows=ledgerRows(draft.baseRecord);
+  if(oldRows.some(r=>r.creditCents>0&&(!newRows.some(n=>n.saleId===r.saleId)))){
+    alert('Een eerder opgeslagen creditbon ontbreekt in de verkopen. Opslaan is gestopt om openstaand credit te beschermen.');return;
+  }
+  if(oldRows.some(r=>r.creditCents>(newRows.find(n=>n.saleId===r.saleId)?.creditCents??0))&&
+      !confirm('Een eerder geregistreerd creditbedrag wordt verlaagd. Klopt deze correctie?'))return;
+  const user=currentUser,epoch=closingSyncEpoch;
+  closingSaveBusy=true;renderClosing();
+  try{
+    // Controleer direct vóór het opslaan of er op de tablet nieuwe bonnen zijn.
+    const fresh=await getDocsFromServer(collection(db,'sales'));
+    if(user!==currentUser||epoch!==closingSyncEpoch)return;
+    const freshSales=fresh.docs.map(x=>({id:x.id,...x.data()}));
+    // Vergelijk met de bonnen die de beheerder bij aanvang controleerde.
+    if(ledgerDaySignature(freshSales,date)!==ledgerDaySignature(list.map(i=>i.sale),date)){
+      sales=freshSales;autoSyncSalesSig=currentSalesSignature();salesReady=true;
+      renderHistory();renderClosing();
+      alert('Er zijn nieuwe of gewijzigde bonnen op deze dag. Controleer de bonnen en sla opnieuw op.');return;
+    }
+    const ref=doc(db,'closings',date),savedAt=new Date().toISOString();
+    const patch=await runTransaction(db,async tx=>{
+      const snap=await tx.get(ref),record=snap.exists()?snap.data():{};
+      if(ledgerRev(record)!==draft.baseRev)throw Error('LEDGER_CONFLICT');
+      // Een betaling maakt de oorspronkelijke verdeling definitief. Nooit een
+      // bestaande schuld wijzigen of verwijderen terwijl daarop is afbetaald.
+      for(const r of ledgerRows(record)){
+        const n=newRows.find(x=>x.saleId===r.saleId);
+        if(paidFor(record,r.saleId)>0&&(!n||['cashCents','onlineCents','creditCents','totalCents'].some(k=>n[k]!==r[k])))throw Error('CREDIT_LOCKED');
+      }
+      const next={date,salesTotal:t.sales/100,countedCash:(t.cash+t.oldCash)/100,
+        difference:t.diff/100,commission:d.commission,savedAt,
+        cashReceived:(t.cash+t.oldCash)/100,onlineReceived:(t.online+t.oldOnline)/100,creditTotal:t.credit/100,
+        receivedTotal:(t.cash+t.online+t.oldCash+t.oldOnline)/100,
+        dayCreditPayments:(t.oldCash+t.oldOnline)/100,
+        ledgerRows:newRows,ledgerRevision:ledgerRev(record)+1,ledgerSavedAt:savedAt,ledgerSavedBy:user.email};
+      if(snap.exists()&&!Array.isArray(record.ledgerRows)){
+        if(Number.isFinite(record.countedCash))next.legacyCountedCash=record.countedCash;
+        if(Number.isFinite(record.difference))next.legacyDifference=record.difference;
+      }
+      tx.set(ref,next,{merge:true});
+      return {...record,...next};
+    });
+    if(user!==currentUser||epoch!==closingSyncEpoch)return;
+    if(ledgerRev(closingRecords.get(date))<=ledgerRev(patch))closingRecords.set(date,patch);
+    closingDrafts.delete(date);renderClosing();renderCredit();
+    showToast('Dagafsluiting opgeslagen.');
+  }catch(err){
+    if(user!==currentUser||epoch!==closingSyncEpoch)return;
+    console.error('Dagafsluiting opslaan:',err);
+    alert(err.message==='LEDGER_CONFLICT'?'Een andere beheerder heeft deze dag gewijzigd. Gebruik Opnieuw laden en controleer de bedragen.':err.message==='CREDIT_LOCKED'?'Er is al op deze creditbon afbetaald. De oorspronkelijke verdeling mag niet worden gewijzigd.':'Dagafsluiting niet opgeslagen. Controleer internet of Firebase-rechten. '+(err.code||err.message||''));
+  }finally{if(user===currentUser&&epoch===closingSyncEpoch){closingSaveBusy=false;renderClosing();}}
+};
+
+function creditEntries(){
+  const entries=[];
+  for(const [date,record] of closingRecords){
+    for(const row of ledgerRows(record)){
+      if(!(row.creditCents>0))continue;
+      const payments=ledgerPayments(record).filter(p=>p.saleId===row.saleId).sort((a,b)=>String(a.paymentDate).localeCompare(String(b.paymentDate))||String(a.createdAt).localeCompare(String(b.createdAt)));
+      const paid=payments.reduce((n,p)=>n+p.amountCents,0);
+      entries.push({key:date+'|'+row.saleId,date,row,payments,paid,balance:row.creditCents-paid});
+    }
+  }
+  return entries.sort((a,b)=>String(a.row.customer).localeCompare(String(b.row.customer),'nl',{sensitivity:'base'})||a.date.localeCompare(b.date)||String(a.row.invoiceNumber).localeCompare(String(b.row.invoiceNumber)));
+}
+function renderCredit(){
   if(currentRole!=='admin')return;
-  const date=document.getElementById('closingDate').value||today(), d=closingData(date);
-  const counted=Number(document.getElementById('countedCash').value||0), diff=counted-d.total;
-  printHtml(`<h1>Maxi-Truck — Dagafsluiting</h1><p><strong>Datum:</strong> ${esc(date)}</p><table><tr><th>Code</th><th>Product</th><th>Aantal</th><th>Totaal</th></tr>${d.products.map(p=>`<tr><td>${esc(p.code)}</td><td>${esc(p.name)}</td><td>${p.qty}</td><td>${money(p.total)}</td></tr>`).join('')}</table><p><strong>Totale verkoop:</strong> ${money(d.total)}</p><p><strong>Geld geteld:</strong> ${money(counted)}</p><p><strong>Verschil:</strong> ${money(diff)}</p><p><strong>Totale commissie:</strong> ${money(d.commission)}</p>`);
+  const all=creditEntries(),open=all.filter(x=>x.balance>0),q=ledgerEl('creditSearch').value.trim().toLowerCase(),showPaid=ledgerEl('creditShowPaid').checked;
+  showLedgerStatus('creditLoadStatus',ledgerSyncMessage());
+  ledgerEl('creditOutstandingTotal').textContent=closingReady||closingRecords.size?ledgerMoney(open.reduce((n,e)=>n+e.balance,0)):'—';
+  ledgerEl('creditOutstandingCount').textContent=closingReady||closingRecords.size?String(open.length):'—';
+  const filtered=(showPaid?all:open).filter(e=>!q||(''+e.row.customer+' '+e.row.invoiceNumber).toLowerCase().includes(q));
+  const list=ledgerEl('creditList');
+  const expanded=new Set([...list.querySelectorAll('details[open]')].map(d=>d.dataset.creditHistory));
+  let html='<table class="ledger-table"><thead><tr><th>Klant / bon</th><th>Verkoopdatum</th><th>Bonbedrag</th><th>Oorspr. CREDIT</th><th>Afbetaald</th><th>Nog te betalen</th><th></th></tr></thead><tbody>';
+  let prev=null;
+  for(const e of filtered){
+    if(e.row.customer.toLowerCase()!==prev){
+      const group=filtered.filter(x=>x.row.customer.toLowerCase()===e.row.customer.toLowerCase());
+      html+='<tr class="ledger-group"><td colspan="7">'+esc(e.row.customer)+' — openstaand '+ledgerMoney(group.reduce((n,x)=>n+x.balance,0))+'</td></tr>';
+      prev=e.row.customer.toLowerCase();
+    }
+    const history=e.payments.length?'<details data-credit-history="'+esc(e.key)+'" '+(expanded.has(e.key)?'open':'')+'><summary>'+e.payments.length+' betaling(en)</summary>'+e.payments.map(p=>'<div>'+esc(p.paymentDate)+' • '+esc(p.method)+' • '+ledgerMoney(p.amountCents)+'</div>').join('')+'</details>':'<div class="muted">Geen afbetalingen</div>';
+    html+='<tr><td><strong>'+esc(e.row.invoiceNumber)+'</strong>'+history+'</td><td>'+esc(e.date)+'</td><td class="ledger-amount">'+ledgerMoney(e.row.totalCents)+'</td><td class="ledger-amount">'+ledgerMoney(e.row.creditCents)+'</td><td class="ledger-amount">'+ledgerMoney(e.paid)+'</td><td class="ledger-amount '+(e.balance>0?'ledger-red':'ledger-green')+'">'+ledgerMoney(e.balance)+'</td><td>'+
+      (e.balance>0?'<button type="button" class="secondary" data-credit-key="'+esc(e.key)+'" '+(!canWriteLedger()||creditPaymentBusy?'disabled':'')+'>Betaling</button>':'<strong class="ledger-green">Betaald</strong>')+'</td></tr>';
+  }
+  html+='</tbody></table>';
+  list.innerHTML=filtered.length?html:'<div class="muted">'+(!closingReady&&!closingRecords.size?'Creditgegevens worden geladen.':q?'Geen bonnen gevonden.':showPaid?'Nog geen creditbonnen.':'Geen openstaande creditbonnen.')+'</div>';
+  renderCreditPaymentForm();
+}
+function renderCreditPaymentForm(){
+  const e=creditEntries().find(x=>x.key===creditSelected);
+  if(!e){ledgerEl('creditPaymentCard').classList.add('hidden');return;}
+  ledgerEl('creditPaymentCard').classList.remove('hidden');
+  ledgerEl('creditSelectedInfo').innerHTML='<p><strong>'+esc(e.row.customer)+'</strong> • '+esc(e.row.invoiceNumber)+' • verkoop '+esc(e.date)+'</p><p>Nog te betalen: <strong class="'+(e.balance>0?'ledger-red':'ledger-green')+'">'+ledgerMoney(e.balance)+'</strong></p>';
+  ledgerEl('creditPaymentDate').min=e.date;ledgerEl('creditPaymentDate').max=today();
+  const a=ledgerParse(ledgerEl('creditPaymentAmount').value),pDate=ledgerEl('creditPaymentDate').value;
+  const valid=a.valid&&a.entered&&a.cents>0&&a.cents<=e.balance&&pDate>=e.date&&pDate<=today();
+  ledgerEl('creditPaymentRemaining').textContent=a.valid&&a.cents>=0&&a.cents<=e.balance?'Na betaling openstaand: '+ledgerMoney(e.balance-a.cents):'Vul een geldig bedrag in tot maximaal '+ledgerMoney(e.balance)+'.';
+  ledgerEl('saveCreditPaymentBtn').disabled=!canWriteLedger()||creditPaymentBusy||!valid;
+  for(const id of ['creditPaymentDate','creditPaymentAmount','creditPaymentMethod','cancelCreditPaymentBtn'])ledgerEl(id).disabled=creditPaymentBusy;
+}
+ledgerEl('creditSearch').addEventListener('input',renderCredit);
+ledgerEl('creditShowPaid').addEventListener('change',renderCredit);
+ledgerEl('creditList').addEventListener('click',event=>{
+  const button=event.target.closest('[data-credit-key]');
+  if(!button||!canWriteLedger()||creditPaymentBusy)return;
+  creditSelected=button.dataset.creditKey;
+  ledgerEl('creditPaymentDate').value=today();
+  ledgerEl('creditPaymentAmount').value='';ledgerEl('creditPaymentMethod').value='CASH';
+  showLedgerStatus('creditPaymentError','');
+  renderCreditPaymentForm();
+  ledgerEl('creditPaymentCard').scrollIntoView({behavior:'smooth',block:'nearest'});
+  ledgerEl('creditPaymentAmount').focus({preventScroll:true});
+});
+ledgerEl('cancelCreditPaymentBtn').onclick=()=>{
+  if(creditPaymentBusy)return;
+  creditSelected=null;ledgerEl('creditPaymentCard').classList.add('hidden');
+};
+for(const id of ['creditPaymentDate','creditPaymentAmount','creditPaymentMethod']){
+  ledgerEl(id).addEventListener('input',()=>{showLedgerStatus('creditPaymentError','');renderCreditPaymentForm();});
+}
+ledgerEl('saveCreditPaymentBtn').onclick=async()=>{
+  if(!canWriteLedger()||creditPaymentBusy)return;
+  const entry=creditEntries().find(x=>x.key===creditSelected);
+  if(!entry)return;
+  const amount=ledgerParse(ledgerEl('creditPaymentAmount').value),paymentDate=ledgerEl('creditPaymentDate').value,method=ledgerEl('creditPaymentMethod').value;
+  if(!amount.valid||amount.cents<=0||amount.cents>entry.balance||paymentDate<entry.date||paymentDate>today()||!['CASH','ONLINE'].includes(method)){
+    showLedgerStatus('creditPaymentError','Controleer het bedrag, de datum en de betaalwijze.');return;
+  }
+  if(!confirm('Betaling opslaan voor '+entry.row.customer+' ('+entry.row.invoiceNumber+')?\n'+ledgerMoney(amount.cents)+' '+method+' op '+paymentDate))return;
+  const user=currentUser,epoch=closingSyncEpoch;
+  const payment={id:makeId('mtpay'),saleId:entry.row.saleId,paymentDate,method,amountCents:amount.cents,createdAt:new Date().toISOString(),createdBy:user.email};
+  creditPaymentBusy=true;showLedgerStatus('creditPaymentError','');renderCredit();
+  try{
+    const ref=doc(db,'closings',entry.date);
+    const next=await runTransaction(db,async tx=>{
+      const snap=await tx.get(ref);
+      if(!snap.exists())throw Error('CREDIT_NOT_FOUND');
+      const record=snap.data(),row=ledgerRows(record).find(r=>r.saleId===entry.row.saleId);
+      if(!row||!(row.creditCents>0))throw Error('CREDIT_NOT_FOUND');
+      const payments=ledgerPayments(record);
+      if(payments.some(p=>p.id===payment.id))return record;
+      if(amount.cents>row.creditCents-paidFor(record,row.saleId))throw Error('CREDIT_BALANCE_CHANGED');
+      const patch={ledgerPayments:[...payments,payment],ledgerRevision:ledgerRev(record)+1};
+      tx.update(ref,patch);
+      return {...record,...patch};
+    });
+    if(user!==currentUser||epoch!==closingSyncEpoch)return;
+    if(ledgerRev(closingRecords.get(entry.date))<=ledgerRev(next))closingRecords.set(entry.date,next);
+    ledgerEl('creditPaymentAmount').value='';renderClosing();renderCredit();
+    showToast('Betaling opgeslagen.');
+  }catch(err){
+    if(user!==currentUser||epoch!==closingSyncEpoch)return;
+    console.error('Creditbetaling opslaan:',err);
+    showLedgerStatus('creditPaymentError',err.message==='CREDIT_BALANCE_CHANGED'?'Het openstaande bedrag is intussen gewijzigd door een andere beheerder. Controleer het bedrag opnieuw.':err.message==='CREDIT_NOT_FOUND'?'Deze creditbon staat niet meer open.':'Betaling niet bevestigd. Controleer de betalingsgeschiedenis en internet/Firebase-rechten voordat je opnieuw opslaat. '+(err.code||err.message||''));
+  }finally{if(user===currentUser&&epoch===closingSyncEpoch){creditPaymentBusy=false;renderCredit();}}
+};
+
+ledgerEl('printClosingBtn').onclick=()=>{
+  if(currentRole!=='admin'||!salesReady||!closingReady)return;
+  const date=ledgerDate(),d=closingData(date),view=dayLedger(date),t=view.totals;
+  if(t.invalid||view.draft.groupInputs.size||view.draft.baseRev!==ledgerRev(closingRecords.get(date)))return;
+  const saved=closingRecords.get(date);
+  const concept=view.draft.dirty||closingSalesNeedSave(view)||!saved?.ledgerSavedAt;
+  printHtml('<h1>Maxi-Truck — Dagafsluiting</h1><p><strong>Datum:</strong> '+esc(date)+(concept?' • CONCEPT (niet opgeslagen)':'')+'</p>'+
+    '<h2>Controle per klant</h2><table><tr><th>Klant / bon</th><th>Bon</th><th>CASH</th><th>ONLINE</th><th>CREDIT</th><th>Verschil</th><th>OK</th></tr>'+
+    view.list.map(({sale:s,state:r})=>'<tr><td>'+esc(ledgerSaleName(s))+'<br>'+esc(s.invoiceNumber||s.id)+'</td><td>'+ledgerMoney(r.total)+'</td><td>'+ledgerMoney(r.cash.cents)+'</td><td>'+ledgerMoney(r.online.cents)+'</td><td>'+ledgerMoney(r.credit.cents)+'</td><td>'+ledgerMoney(r.diff)+'</td><td>'+(r.checked?'✓':'—')+'</td></tr>').join('')+'</table>'+
+    '<h2>Afbetalingen creditbonnen</h2><table><tr><th>Klant / bon</th><th>Verkoopdatum</th><th>Betaalwijze</th><th>Ontvangen</th></tr>'+
+    (view.payments.map(p=>'<tr><td>'+esc(p.customer)+'<br>'+esc(p.invoiceNumber)+'</td><td>'+esc(p.sourceDate)+'</td><td>'+esc(p.method)+'</td><td>'+ledgerMoney(p.amountCents)+'</td></tr>').join('')||'<tr><td colspan="4">Geen afbetalingen</td></tr>')+'</table>'+
+    '<p><strong>Totale verkoop:</strong> '+ledgerMoney(t.sales)+'</p><p><strong>CASH ontvangen (incl. afbetalingen):</strong> '+ledgerMoney(t.cash+t.oldCash)+'</p><p><strong>ONLINE ontvangen (incl. afbetalingen):</strong> '+ledgerMoney(t.online+t.oldOnline)+'</p><p><strong>Totaal ontvangen:</strong> '+ledgerMoney(t.cash+t.online+t.oldCash+t.oldOnline)+'</p><p><strong>Nieuwe CREDIT:</strong> '+ledgerMoney(t.credit)+'</p><p><strong>Verschil bonnen:</strong> '+ledgerMoney(t.diff)+'</p><p><strong>Totale commissie:</strong> '+money(d.commission)+'</p>'+
+    '<h2>Verkochte producten</h2><table><tr><th>Code</th><th>Product</th><th>Aantal</th><th>Totaal</th></tr>'+d.products.map(p=>'<tr><td>'+esc(p.code)+'</td><td>'+esc(p.name)+'</td><td>'+p.qty+'</td><td>'+money(p.total)+'</td></tr>').join('')+'</table>');
 };
 
 function printHtml(html){

@@ -23,6 +23,31 @@
     @media(max-width:700px){
       #backToTopBtn{right:12px;bottom:12px;width:48px;height:48px}
     }
+
+    /* Extra velden uitsluitend voor dagafsluiting en openstaande credit. */
+    #view-closing .ledger-table,#view-credit .ledger-table{width:100%;border-collapse:collapse}
+    #view-closing .ledger-table th,#view-closing .ledger-table td,#view-credit .ledger-table th,#view-credit .ledger-table td{padding:9px 7px;text-align:left;vertical-align:middle;border-bottom:1px solid #d1d5db}
+    #view-closing .ledger-table td input[type=text]{width:100%;min-width:84px;box-sizing:border-box;text-align:right}
+    #view-closing .ledger-table td input[type=checkbox]{width:22px;height:22px;cursor:pointer}
+    .ledger-group td{font-weight:800;background:#e5e7eb;color:#111827}
+    .ledger-ok td{background:#dcfce7;color:#166534}
+    .ledger-credit td{background:#dbeafe;color:#1e40af}
+    .ledger-error td{background:#fee2e2;color:#991b1b}
+    .ledger-amount{white-space:nowrap;font-variant-numeric:tabular-nums}
+    .ledger-note{font-size:.9rem;color:#475569;margin:8px 0}
+    .ledger-alert{padding:10px 12px;border:1px solid #f59e0b;background:#fffbeb;color:#92400e;border-radius:8px;margin:10px 0;white-space:normal}
+    .ledger-red{color:#b91c1c;font-weight:800}
+    .ledger-green{color:#166534;font-weight:800}
+    .ledger-blue{color:#1e40af;font-weight:800}
+    .ledger-totals{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:10px;margin:12px 0}
+    .ledger-totals>div{border:1px solid #d1d5db;border-radius:8px;padding:9px 12px;display:grid;gap:5px}
+    .ledger-totals strong{font-size:1.1rem}
+    #creditPaymentCard label{display:grid;gap:4px}
+    #creditPaymentCard select{width:100%}
+    #creditList details summary{cursor:pointer}
+    #closingLedgerTableWrap,#creditList,#creditDailyPayments{overflow-x:auto}
+    #closingLedgerTableWrap table{min-width:720px}
+    #creditList table{min-width:680px}
   </style>
 </head>
 <body>
@@ -62,6 +87,7 @@
   <button data-view="customers">Klanten</button>
   <button data-view="history">RECENTLY SALES</button>
   <button data-view="closing">Dag afsluiten</button>
+  <button data-view="credit">Openstaande credit</button>
 </nav>
 
 <main id="appMain" class="hidden">
@@ -288,30 +314,101 @@
       <label>Datum
         <input id="closingDate" type="date">
       </label>
-      <div id="closingSummary"></div>
+      <div id="closingLoadStatus" class="ledger-alert hidden" role="status"></div>
+      <div id="closingConflict" class="ledger-alert hidden">
+        Deze dagafsluiting is op een ander apparaat gewijzigd. Laad de nieuwste gegevens voordat je opslaat.
+        <button id="reloadClosingBtn" class="secondary" type="button">Opnieuw laden</button>
+      </div>
+      <div id="closingLegacyInfo" class="ledger-alert hidden"></div>
+      <h3>Controle per klant</h3>
+      <p class="ledger-note">Vul CASH, ONLINE en eventueel CREDIT in. Bij meerdere bonnen kun je het klanttotaal invoeren en op Verdelen klikken. Vink aan als het klopt. Credit blijft openstaan na opslaan.</p>
+      <div id="closingLedgerTableWrap">
+        <table class="ledger-table">
+          <thead><tr><th>Klant / bon</th><th>Bonbedrag</th><th>CASH (CG)</th><th>ONLINE (CG)</th><th>CREDIT (CG)</th><th>Verschil</th><th>OK</th></tr></thead>
+          <tbody id="closingLedgerBody"></tbody>
+        </table>
+      </div>
+      <div id="closingCheckStatus" class="ledger-note" aria-live="polite"></div>
     </div>
-
+    <div class="card">
+      <h2>Afbetalingen creditbonnen op deze dag</h2>
+      <p class="ledger-note">Deze betalingen tellen mee bij ontvangen geld, niet opnieuw bij de omzet. Je voert ze in bij Openstaande credit.</p>
+      <div id="creditDailyPayments"></div>
+    </div>
     <div class="card">
       <h2>Kascontrole</h2>
       <div class="grid2">
-        <label>Totale verkoop
+        <label>Totale verkoop (bonnen)
           <input id="closingSalesTotal" readonly>
         </label>
-        <label>Geld geteld (CG)
-          <input id="countedCash" type="number" min="0" step="0.01" placeholder="0.00">
+        <label>CASH ontvangen (incl. afbetalingen)
+          <input id="countedCash" readonly>
         </label>
-        <label>Verschil
+        <label>ONLINE ontvangen (incl. afbetalingen)
+          <input id="closingOnlineTotal" readonly>
+        </label>
+        <label>Nieuwe CREDIT op verkoopbonnen
+          <input id="closingCreditTotal" readonly>
+        </label>
+        <label>Totaal ontvangen (CASH + ONLINE)
+          <input id="closingReceivedTotal" readonly>
+        </label>
+        <label>Verschil bonnen (excl. afbetalingen)
           <input id="cashDifference" readonly>
         </label>
         <label>Totale commissie
           <input id="closingCommission" readonly>
         </label>
       </div>
+      <div id="closingPaymentBreakdown" class="ledger-note"></div>
       <div class="actions">
-        <button id="saveClosingBtn">Dagafsluiting opslaan</button>
-        <button id="printClosingBtn" class="secondary">Dagafsluiting printen</button>
+        <button id="saveClosingBtn" type="button">Dagafsluiting opslaan</button>
+        <button id="printClosingBtn" class="secondary" type="button">Dagafsluiting printen</button>
       </div>
-      <div id="closingSavedMsg" class="success-msg hidden"></div>
+      <div id="closingSavedMsg" class="success-msg hidden" role="status"></div>
+    </div>
+    <div class="card">
+      <h2>Verkochte producten</h2>
+      <div id="closingSummary"></div>
+    </div>
+  </section>
+
+  <section id="view-credit" class="view">
+    <div class="card">
+      <h2>Openstaande credit</h2>
+      <div id="creditLoadStatus" class="ledger-alert hidden" role="status"></div>
+      <div class="ledger-totals">
+        <div><span>Totaal openstaand</span><strong id="creditOutstandingTotal">CG 0.00</strong></div>
+        <div><span>Openstaande bonnen</span><strong id="creditOutstandingCount">0</strong></div>
+      </div>
+      <div class="grid2">
+        <label>Zoek klant of bonnummer
+          <input id="creditSearch" type="search" placeholder="Klantnaam of bonnummer">
+        </label>
+        <label class="checkbox-label"><input id="creditShowPaid" type="checkbox"> Toon ook volledig betaalde bonnen</label>
+      </div>
+      <div id="creditList"></div>
+    </div>
+    <div class="card hidden" id="creditPaymentCard">
+      <div class="row-between">
+        <h2>Deelbetaling invoeren</h2>
+        <button id="cancelCreditPaymentBtn" class="secondary" type="button">Sluiten</button>
+      </div>
+      <div id="creditSelectedInfo"></div>
+      <div class="grid3">
+        <label>Datum ontvangen
+          <input id="creditPaymentDate" type="date">
+        </label>
+        <label>Ontvangen bedrag (CG)
+          <input id="creditPaymentAmount" type="text" inputmode="decimal" autocomplete="off" placeholder="0.00">
+        </label>
+        <label>Betaalwijze
+          <select id="creditPaymentMethod"><option value="CASH">CASH</option><option value="ONLINE">ONLINE</option></select>
+        </label>
+      </div>
+      <p id="creditPaymentRemaining" class="ledger-note" aria-live="polite"></p>
+      <div id="creditPaymentError" class="ledger-alert hidden" role="alert"></div>
+      <button id="saveCreditPaymentBtn" type="button">Betaling opslaan</button>
     </div>
   </section>
 </main>
@@ -333,8 +430,8 @@
 <button id="backToTopBtn" type="button" aria-label="Naar boven" title="Naar boven">↑</button>
 
 
-<script type="module" src="firebase-app.js?v=64-1"></script>
+<script type="module" src="firebase-app.js?v=65-1"></script>
 
-<script type="module" src="app.js?v=64-1"></script>
+<script type="module" src="app.js?v=65-1"></script>
 </body>
 </html>

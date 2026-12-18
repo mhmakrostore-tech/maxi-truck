@@ -6,7 +6,7 @@ import {
 } from 'https://www.gstatic.com/firebasejs/12.1.0/firebase-auth.js';
 import {
   initializeFirestore, getFirestore, persistentLocalCache, persistentMultipleTabManager,
-  collection, doc, getDocs, setDoc, addDoc, deleteDoc, updateDoc,
+  collection, doc, getDocs, getDocsFromServer, runTransaction, setDoc, addDoc, deleteDoc, updateDoc,
   query, where, orderBy, onSnapshot, writeBatch, increment
 } from 'https://www.gstatic.com/firebasejs/12.1.0/firebase-firestore.js';
 
@@ -37,5 +37,5 @@ export const googleProvider = new GoogleAuthProvider();
 
 export {
   signInWithPopup, signInWithEmailAndPassword, onAuthStateChanged, signOut,
-  collection, doc, getDocs, setDoc, addDoc, deleteDoc, updateDoc, query, where, orderBy, onSnapshot, writeBatch, increment
+  collection, doc, getDocs, getDocsFromServer, runTransaction, setDoc, addDoc, deleteDoc, updateDoc, query, where, orderBy, onSnapshot, writeBatch, increment
 };
